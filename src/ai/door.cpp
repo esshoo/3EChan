@@ -153,7 +153,11 @@ void Door::Reset() {
 
     World* world = g_game ? g_game->GetWorld() : nullptr;
     s32 levelID = world ? world->GetCurLevelID() : 0;
-    const bool startsUnlocked = levelID != 7 && killThingsCRC == 0;
+    const u32 petalIndex = world ? world->GetCurrentPetalIndex() : 0u;
+    const bool restoredCompletedEncounter = levelID != 7 && killThingsCRC != 0 &&
+        Player::s_player && Player::s_player->HasCompletedDoorGateEncounter(
+            levelID, petalIndex, static_cast<u32>(killThingsCRC));
+    const bool startsUnlocked = levelID != 7 && (killThingsCRC == 0 || restoredCompletedEncounter);
     if (levelID == 7) {
         doorState = 5;
     }
@@ -167,7 +171,13 @@ void Door::Reset() {
     // PSX: reset animation and state fields
     currentOpen = 0;
     cutsceneTriggered = 0;
-    deathCountdown = 3;
+    ActiveZone* encounterZone = (doorState == 0 && killThingsCRC != 0 && g_ai)
+        ? static_cast<ActiveZone*>(g_ai->activeZoneList.FindNodeCRC(static_cast<u32>(killThingsCRC), nullptr))
+        : nullptr;
+    const bool hasExpectedEncounter = encounterZone && encounterZone->HasUnresolvedEncounter();
+    // Preserve the original three-frame counter, but hold it unarmed while
+    // authored enemies or an enemy generator still belong to this zone.
+    deathCountdown = (doorState == 0 && hasExpectedEncounter) ? -1 : 3;
     drawRot.y = baseRotY;
 
     LOG("[Door::Reset] name=%s state=%d pos=(%d,%d,%d) baseRotY=%d targetCRC=0x%08X model=%p flags=0x%X blockNum=%d",
@@ -455,10 +465,22 @@ void Door::DeathCheck() {
         // 0x800A6E30 = ActiveZone::GetNumberOfThinkingMembers
         ActiveZone* az = static_cast<ActiveZone*>(static_cast<ccNode*>(killTarget));
         s32 thinkingCount = az->GetNumberOfThinkingMembers();
+        s32 unresolvedEncounterCount = az->GetUnresolvedEncounterCount();
 
         if (thinkingCount > 0) {
             // Still alive - reset countdown
             deathCountdown = 3;
+        }
+        else if (unresolvedEncounterCount > 0) {
+            // Members may not be activated yet because their blocks are not
+            // active. Keep the existing countdown parked until they are killed.
+            deathCountdown = -1;
+            return;
+        }
+        else if (deathCountdown < 0) {
+            // No combatants or pending waves remain: start the original delay.
+            deathCountdown = 3;
+            return;
         }
         else {
             // No thinking members - decrement countdown
@@ -473,6 +495,12 @@ void Door::DeathCheck() {
         // PSX: if level != 6, set state 1 + SFX 158; if level 6, call Open
         World* deathWorld = g_game ? g_game->GetWorld() : nullptr;
         s32 levelID = deathWorld ? deathWorld->GetCurLevelID() : 0;
+        if (Player::s_player && killThingsCRC != 0) {
+            Player::s_player->MarkDoorGateEncounterCompleted(
+                levelID,
+                deathWorld ? deathWorld->GetCurrentPetalIndex() : 0u,
+                static_cast<u32>(killThingsCRC));
+        }
         if (levelID == 6) {
             Open();
         }

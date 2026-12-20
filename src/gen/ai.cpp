@@ -920,6 +920,19 @@ void AI::MoveCamera() {
 // Special case: type==6/subType==0 = player spawn point (sets position).
 void AI::Populate() {
     MARKFUNCTION(0x80056214);
+
+    // AI entities and ActiveZones are rebuilt on checkpoint death, but the
+    // player's checkpoint object survives. Restore its cleared gate encounters
+    // before any door or enemy population registers against the new zones.
+    Player* player = Player::s_player;
+    World* world = g_game ? g_game->GetWorld() : nullptr;
+    if (player) {
+        const bool matchingCheckpoint = player->checkpoint.IsValid() && world &&
+            player->checkpoint.levelIndex == static_cast<s32>(world->GetCurrentLevelIndex()) &&
+            player->checkpoint.petalIndex == static_cast<s32>(world->GetCurrentPetalIndex());
+        player->RestoreDoorGateCheckpointProgress(matchingCheckpoint);
+    }
+
     PopulateActiveZones();
     PopulateActiveZonesPaths();
     PopulateActiveZonesSubZones();
@@ -965,7 +978,7 @@ void AI::Populate() {
             Player* player = Player::s_player;
             if (player) {
                 World* world = g_game ? g_game->GetWorld() : nullptr;
-                if (world && world->ConsumePlayerResetOnLoad()) {
+                if (world) {
                     player->Reset();
                 }
 
@@ -1095,6 +1108,9 @@ void AI::UnPopulate(s16 blockNum) {
     // PSX: remove player from humanoidList before clearing
     Player* player = Player::s_player;
     if (player) {
+        // PSX leaves a dangling target here, shit.
+        player->ReleaseTarget();
+        player->StopStunEffect();
         humanoidList.RemNode(static_cast<ccMinNode*>(player));
     }
 
@@ -1336,6 +1352,7 @@ void AI::ParseBehaviourAttribScript() {
 
     ccFile file;
     if (!file.Open("scr/behave.txt", ccFile::OPEN_READ)) {
+        LOG_ALWAYS("[AI] Failed to open: scr/behave.txt");
         return;
     }
 
@@ -1485,6 +1502,8 @@ void AI::ParseBehaviourAttribScript() {
 
     delete[] buffer;
     file.Close();
+
+    LOG_ALWAYS("[AI] behave.txt: %d behaviours", behaviourList.GetNumElements());
 }
 
 // PSX: aiPrivHandler (AI.CPP:257, 0x800540E0) - handler callback

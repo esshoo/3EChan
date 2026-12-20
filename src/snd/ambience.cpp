@@ -1,6 +1,7 @@
 #include "snd/ambience.h"
 
 #include "gen/common.h"
+#include "gen/time.h"
 #include "snd/sound.h"
 #include "snd/adpcm.h"
 #include "xclib/xcfile.h"
@@ -144,6 +145,7 @@ s32 Ambiance::Start(s32 space) {
 
     curSpace = (space == -1) ? defaultSpace : space;
     if (curSpace < 0 || curSpace >= (s32)spaces.size()) curSpace = 0;
+    ApplySpaceReverb();
 
     prevSpace = -1;
     mix = 1.0f;
@@ -167,6 +169,7 @@ s32 Ambiance::Stop() {
 
     if (!running) return 100;
     StopVoices();
+    AudioEngine::SetReverb(0);
     running = false;
     return 100;
 }
@@ -203,6 +206,7 @@ void Ambiance::SetSpace(s32 space) {
     fgCur = Layer{};
     prevSpace = curSpace;
     curSpace = space;
+    ApplySpaceReverb();
     mix = 0.0f;
     crossfading = true;
 }
@@ -242,6 +246,13 @@ void Ambiance::FadeOut(u32 durationMs) {
     globalFadeStep = 1.0f / (f32)frames;
     globalFadeDir = -1;
     // Stay running at silence so a later FadeIn resumes without a reload.
+}
+
+// PSX: Start/SetSpace set depth, then mode.
+void Ambiance::ApplySpaceReverb() const {
+    const Space& sp = spaces[curSpace];
+    AudioEngine::SetReverbDepth((s16)sp.reverbDepth);
+    AudioEngine::SetReverb(sp.reverbMode);
 }
 
 f32 Ambiance::MasterGain() const {
@@ -288,9 +299,19 @@ void Ambiance::Update() {
 
     if (!running) return;
 
+    // Fade steps assume 60 calls per second.
+    static f64 s_lastUpdateTime = 0.0;
+    const f64 now = Time::GetTimeInSeconds();
+    f64 elapsed = now - s_lastUpdateTime;
+    s_lastUpdateTime = now;
+    if (elapsed < 0.0 || elapsed > 0.1) {
+        elapsed = 1.0 / 60.0;
+    }
+    const f32 stepScale = (f32)(elapsed * 60.0);
+
     // Global fade gate (level enter/exit, engine mute).
     if (globalFadeDir != 0) {
-        globalFade += globalFadeStep * (f32)globalFadeDir;
+        globalFade += globalFadeStep * stepScale * (f32)globalFadeDir;
         if (globalFade <= 0.0f) {
             globalFade = 0.0f;
             globalFadeDir = 0;
@@ -303,7 +324,7 @@ void Ambiance::Update() {
 
     // Space crossfade: advance mix; the outgoing bed is stopped once fully out.
     if (crossfading) {
-        mix += crossFadeStep;
+        mix += crossFadeStep * stepScale;
         if (mix >= 1.0f) {
             mix = 1.0f;
             crossfading = false;

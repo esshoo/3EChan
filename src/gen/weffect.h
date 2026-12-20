@@ -47,19 +47,23 @@ public:
     ComEffect();
     ~ComEffect();
 
+    void ForgetLevelScaleData();
+
     bool LoadETree(s32 resourceHash, s32 miscAnimHash);
     bool LoadSTree(s32 resourceHash, s32 miscAnimHash);
     bool LoadGeo(s32 resourceHash, s32 miscAnimHash);
 
     void SetFrame(s32 frame);
     void SetFrameReal(s32 frameReal16);
+    void UpdateAnimation();
     bool EndOfFrame(s32 frame) const;
     bool HasAnimation() const;
     bool PointInView(const LVector& pos, s32 radius) const;
     OriginalGeo* SetUpFirstGeo();
 
     void Render(const Mat4& worldMatrix, u32 flags);
-    void Render(const LVector& pos, const LVector* scale, const LVector* rotation, u32 flags);
+    void Render(const LVector& pos, const LVector* scale, const LVector* rotation, u32 flags,
+                s32 colourLane = -1, u32 colourWord = 0);
     void InitFastRender(OriginalGeo* geo);
     void DoFastRender();
 
@@ -73,7 +77,7 @@ public:
     OriginalGeo* GetGeo() const;
     OriginalGeo* GetGeo(s32 geoIndex) const;
     bool ResolveGeoByIndex(u32 geoIndex, OriginalGeo** outGeo, Mat4* outLocalMatrix);
-    bool RenderGeoByIndex(u32 geoIndex, const Mat4& worldMatrix, u32 flags);
+    bool RenderGeoByIndex(u32 geoIndex, const Mat4& worldMatrix, u32 flags, bool cullBackfaces = false);
     u32* GetGeoFastWord1Slot(s32 geoIndex);
     bool FastRenderReady() const;
 

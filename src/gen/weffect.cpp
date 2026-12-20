@@ -35,6 +35,7 @@
 #include "snd/sndfact.h"
 #include "pc/log.h"
 
+#include <algorithm>
 #include <vector>
 
 #include "extra/shadowcsm.h"
@@ -74,6 +75,8 @@ struct LateComEffectRender {
     bool hasRotation = false;
     u32 flags = 0;
     s32 frame = 0;
+    s32 colourLane = -1;
+    u32 colourWord = 0;
 };
 
 static std::vector<LateComEffectRender> s_lateComEffectQueue;
@@ -215,7 +218,7 @@ void ComEffect_FlushLateRenderQueue(s32 blockNum) {
             queued.pos,
             queued.hasScale ? &queued.scale : nullptr,
             queued.hasRotation ? &queued.rotation : nullptr,
-            queued.flags);
+            queued.flags, queued.colourLane, queued.colourWord);
     }
 
     s_lateComEffectQueue = std::move(remaining);
@@ -2490,6 +2493,13 @@ ComEffect::ComEffect() {
     MARKFUNCTION(0x8004DB60);
 }
 
+void ComEffect::ForgetLevelScaleData() {
+    if (scaleData && ScaleData_IsLevelData(scaleData)) {
+        scaleData = nullptr;
+        ComEffect_BindScaleDataToModel(this);
+    }
+}
+
 ComEffect::~ComEffect() {
     MARKFUNCTION(0x8004DC90);
 
@@ -2755,6 +2765,7 @@ bool ComEffect::ApplyClutAnimFrame(ClutAnimData* clutAnimData, s32 frame) {
     }
 
     const u16 clut = clutAnimData->GetFrameValue(frame);
+    bool hasMaterialOwnership = false;
 
     auto applyMaterialToGeo = [&](OriginalGeo* geo) -> bool {
         if (!GeoSupportsDynamicUV(geo)
@@ -2762,6 +2773,8 @@ bool ComEffect::ApplyClutAnimFrame(ClutAnimData* clutAnimData, s32 frame) {
             || geo->dynamicPrimCount == 0) {
             return false;
         }
+
+        hasMaterialOwnership = true;
 
         bool wrote = false;
         const f32 cbaWord = static_cast<f32>(clut);
@@ -2920,8 +2933,14 @@ bool ComEffect::ApplyClutAnimFrame(ClutAnimData* clutAnimData, s32 frame) {
             }
         }
 
-        if (appliedMaterial) {
-            geoWord0Slot = kFastWordInactive;
+        // A resolved material table with no match is a valid no-op. Composite
+        // animations include channels for sibling resources (RIPPOST1/2/3).
+        // Falling through here would repaint unrelated materials, including
+        // RIPPOST's water base, with the ripple CLUT.
+        if (appliedMaterial || hasMaterialOwnership) {
+            if (appliedMaterial) {
+                geoWord0Slot = kFastWordInactive;
+            }
             return true;
         }
     }
@@ -3398,6 +3417,13 @@ void ComEffect::SetFrameReal(s32 frameReal16) {
     }
 }
 
+void ComEffect::UpdateAnimation() {
+    MiscAnimNode* liveNode = ComEffect_ResolveLiveMiscAnimNode(this);
+    if (liveNode && frameCount > 0 && currentFrame < frameCount) {
+        ApplyMiscAnimFrame(liveNode, currentFrame, true);
+    }
+}
+
 bool ComEffect::EndOfFrame(s32 frame) const {
     MARKFUNCTION(0x8004E89C);
 
@@ -3509,7 +3535,8 @@ bool ComEffect::PointInView(const LVector& pos, s32 radius) const {
     return true;
 }
 
-void ComEffect::Render(const LVector& pos, const LVector* scale, const LVector* rotation, u32 flags) {
+void ComEffect::Render(const LVector& pos, const LVector* scale, const LVector* rotation, u32 flags,
+                       s32 colourLane, u32 colourWord) {
     MARKFUNCTION(0x8004E950);
 
     if (!model || !model->drawable || !p3d::context) {
@@ -3531,6 +3558,8 @@ void ComEffect::Render(const LVector& pos, const LVector* scale, const LVector* 
         }
         queued.flags = flags;
         queued.frame = currentFrame;
+        queued.colourLane = colourLane;
+        queued.colourWord = colourWord;
         s_lateComEffectQueue.push_back(queued);
         return;
     }
@@ -3702,7 +3731,27 @@ void ComEffect::Render(const LVector& pos, const LVector* scale, const LVector* 
     }
 #endif
     p3d::context->SetPolygonOffset(true, 1.0f, 24.0f);
+    // The PSX reads the mutable colour table for each draw. Preserve the
+    // lens-flare streak's individual colour through deferred rendering.
+    OriginalGeo* colourGeo = colourLane >= 0 ? GetGeo(0) : nullptr;
+    std::vector<GeoRenderVertex> savedColourVerts;
+    if (colourGeo && colourGeo->dynamicVerts && colourGeo->dynamicVertSourceIndex) {
+        savedColourVerts.assign(colourGeo->dynamicVerts,
+                                colourGeo->dynamicVerts + colourGeo->dynamicVertCount);
+        for (u32 i = 0; i < colourGeo->dynamicVertCount; ++i) {
+            if (colourGeo->dynamicVertSourceIndex[i] == colourLane) {
+                DecodePackedColour24Fast(colourWord, &colourGeo->dynamicVerts[i].r,
+                                        &colourGeo->dynamicVerts[i].g, &colourGeo->dynamicVerts[i].b);
+            }
+        }
+        colourGeo->meshBuffer->SetVertexData(colourGeo->dynamicVerts, colourGeo->dynamicVertCount);
+    }
     model->drawable->Display(flags);
+    if (!savedColourVerts.empty()) {
+        memcpy(colourGeo->dynamicVerts, savedColourVerts.data(),
+               savedColourVerts.size() * sizeof(GeoRenderVertex));
+        colourGeo->meshBuffer->SetVertexData(colourGeo->dynamicVerts, colourGeo->dynamicVertCount);
+    }
     p3d::context->SetPolygonOffset(false);
 #if MODERN_GRAPHICS
     if (receiveMappedShadows) {
@@ -3932,7 +3981,7 @@ bool ComEffect::ResolveGeoByIndex(u32 geoIndex, OriginalGeo** outGeo, Mat4* outL
     return false;
 }
 
-bool ComEffect::RenderGeoByIndex(u32 geoIndex, const Mat4& worldMatrix, u32 flags) {
+bool ComEffect::RenderGeoByIndex(u32 geoIndex, const Mat4& worldMatrix, u32 flags, bool cullBackfaces) {
     if (!model || !model->drawable || !p3d::context) {
         return false;
     }
@@ -4024,7 +4073,13 @@ bool ComEffect::RenderGeoByIndex(u32 geoIndex, const Mat4& worldMatrix, u32 flag
                 p3d::context->SetReceiveShadows(true);
             }
 #endif
+            if (cullBackfaces) {
+                p3d::context->SetCullMode(PDDI_CULL_NORMAL);
+            }
             p3d::context->DrawPrimBuffer(geo->meshBuffer);
+            if (cullBackfaces) {
+                p3d::context->SetCullMode(PDDI_CULL_NONE);
+            }
 #if MODERN_GRAPHICS
             if (receiveMappedShadows) {
                 p3d::context->SetReceiveShadows(false);
@@ -4094,6 +4149,60 @@ void ComEffect::InitFastRender(OriginalGeo* geo) {
     }
 }
 
+// Depth-sort key for the fast display paths below. Sorting these instead of the
+// primitives keeps the far-to-near draw order while moving 8 bytes per swap.
+struct FastSortOrder {
+    f32 depth;
+    u32 index;
+};
+
+// Scratch geometry for the batched effect draws. Both fast display paths feed
+// the same vertex layout, so one pair of buffers serves both; they are reused
+// across frames and only ever grow.
+static std::vector<GeoRenderVertex> s_fastBatchVerts;
+static std::vector<u16> s_fastBatchIndices;
+
+static void FastEffectBatchReset() {
+    s_fastBatchVerts.clear();
+    s_fastBatchIndices.clear();
+}
+
+// Appends one triangle (3 verts) or quad (4 verts) as a triangle list.
+static void FastEffectBatchAddPrim(const GeoRenderVertex* verts, u32 vertCount) {
+    const u16 base = static_cast<u16>(s_fastBatchVerts.size());
+    for (u32 i = 0; i < vertCount; i++) {
+        s_fastBatchVerts.push_back(verts[i]);
+    }
+    if (vertCount == 4u) {
+        const u16 quad[6] = { base, static_cast<u16>(base + 1), static_cast<u16>(base + 2),
+                              static_cast<u16>(base + 2), static_cast<u16>(base + 1),
+                              static_cast<u16>(base + 3) };
+        s_fastBatchIndices.insert(s_fastBatchIndices.end(), quad, quad + 6);
+        return;
+    }
+    const u16 tri[3] = { base, static_cast<u16>(base + 1), static_cast<u16>(base + 2) };
+    s_fastBatchIndices.insert(s_fastBatchIndices.end(), tri, tri + 3);
+}
+
+static void FastEffectBatchDraw() {
+    if (s_fastBatchIndices.empty()) {
+        return;
+    }
+    const u32 vertCount = static_cast<u32>(s_fastBatchVerts.size());
+    const u32 indexCount = static_cast<u32>(s_fastBatchIndices.size());
+    pddiPrimBufferDesc desc(PDDI_PRIM_TRIANGLES,
+                            PDDI_V_POSITION | PDDI_V_COLOUR | PDDI_V_UV | PDDI_V_TEXINFO,
+                            vertCount, indexCount);
+    pddiPrimBuffer* buffer = p3d::device->NewPrimBuffer(desc);
+    if (!buffer) {
+        return;
+    }
+    buffer->SetVertexData(s_fastBatchVerts.data(), vertCount);
+    buffer->SetIndices(s_fastBatchIndices.data(), indexCount);
+    p3d::context->DrawPrimBuffer(buffer);
+    buffer->Release();
+}
+
 void ComEffect::FastZSortDisplayGCT3(u32 primCount) {
     MARKFUNCTION(0x8004F5E8);
 
@@ -4125,7 +4234,13 @@ void ComEffect::FastZSortDisplayGCT3(u32 primCount) {
                 drawGeo->dynamicVerts,
                 sizeof(GeoRenderVertex) * drawGeo->dynamicVertCount);
 
-    std::vector<FastSortedTri> sortedTris(static_cast<size_t>(fastDrawCount) * static_cast<size_t>(primCount));
+    // Reused across frames: this used to allocate the full worst-case buffer
+    // (a FastSortedTri is 128 bytes) on every call.
+    static std::vector<FastSortedTri> sortedTris;
+    const size_t sortedTriCapacity = static_cast<size_t>(fastDrawCount) * static_cast<size_t>(primCount);
+    if (sortedTris.size() < sortedTriCapacity) {
+        sortedTris.resize(sortedTriCapacity);
+    }
     u32 sortedTriCount = 0;
 
     for (u32 drawIndex = 0; drawIndex < fastDrawCount; drawIndex++) {
@@ -4212,35 +4327,52 @@ void ComEffect::FastZSortDisplayGCT3(u32 primCount) {
         return;
     }
 
-    for (u32 i = 1u; i < sortedTriCount; i++) {
-        const FastSortedTri key = sortedTris[i];
-        u32 j = i;
-        while (j > 0u && sortedTris[j - 1u].depth < key.depth) {
-            sortedTris[j] = sortedTris[j - 1u];
-            j--;
-        }
-        sortedTris[j] = key;
+    // Sort an index list rather than the primitives. The old insertion sort was
+    // O(n^2) over 128-byte structs, so a few hundred tris meant megabytes of
+    // copying per frame; this moves 8-byte keys and is O(n log n). stable_sort
+    // with the same strict comparison keeps the original tie order.
+    static std::vector<FastSortOrder> sortedTriOrder;
+    if (sortedTriOrder.size() < sortedTriCount) {
+        sortedTriOrder.resize(sortedTriCount);
     }
-
-    static const u16 kTriIndices[3] = { 0, 1, 2 };
-    const u32 format = PDDI_V_POSITION | PDDI_V_COLOUR | PDDI_V_UV | PDDI_V_TEXINFO;
+    for (u32 i = 0u; i < sortedTriCount; i++) {
+        sortedTriOrder[i].depth = sortedTris[i].depth;
+        sortedTriOrder[i].index = i;
+    }
+    std::stable_sort(sortedTriOrder.begin(), sortedTriOrder.begin() + sortedTriCount,
+                     [](const FastSortOrder& a, const FastSortOrder& b) { return a.depth > b.depth; });
 
     p3d::context->SetWorldMatrix(Mat4());
     p3d::context->SetCullMode(PDDI_CULL_NONE);
-    for (u32 triIndex = 0; triIndex < sortedTriCount; triIndex++) {
-        const FastSortedTri& tri = sortedTris[triIndex];
-        pddiPrimBufferDesc desc(PDDI_PRIM_TRIANGLES, format, 3u, 3u);
-        pddiPrimBuffer* buffer = p3d::device->NewPrimBuffer(desc);
-        if (!buffer) {
-            continue;
+
+    // Batch runs of consecutive primitives that share blend state into one draw
+    // instead of one buffer + one draw per triangle. Only *consecutive* entries
+    // merge, so the depth-sorted back-to-front order is preserved exactly, and
+    // the blend state around each run is the same sequence the per-primitive
+    // version produced.
+    for (u32 triIndex = 0; triIndex < sortedTriCount; ) {
+        const FastSortedTri& first = sortedTris[sortedTriOrder[triIndex].index];
+        const bool runSemiTrans = first.usesSemiTrans;
+        const u8 runMode = first.semiTransMode;
+
+        u32 runEnd = triIndex;
+        while (runEnd < sortedTriCount) {
+            const FastSortedTri& tri = sortedTris[sortedTriOrder[runEnd].index];
+            if (tri.usesSemiTrans != runSemiTrans) break;
+            if (runSemiTrans && tri.semiTransMode != runMode) break;
+            // 16-bit indices cap a batch at 65535 vertices.
+            if ((runEnd - triIndex) * 3u + 3u > 65535u) break;
+            runEnd++;
         }
 
-        buffer->SetVertexData(tri.verts, 3u);
-        buffer->SetIndices(kTriIndices, 3u);
+        FastEffectBatchReset();
+        for (u32 i = triIndex; i < runEnd; i++) {
+            FastEffectBatchAddPrim(sortedTris[sortedTriOrder[i].index].verts, 3u);
+        }
 
-        if (tri.usesSemiTrans) {
+        if (runSemiTrans) {
             pddiBlendMode blendMode = PDDI_BLEND_ALPHA;
-            switch (tri.semiTransMode & 3u) {
+            switch (runMode & 3u) {
                 case 1: blendMode = PDDI_BLEND_ADD; break;
                 case 2: blendMode = PDDI_BLEND_SUBTRACT; break;
                 case 3: blendMode = PDDI_BLEND_PSX_QUARTER; break;
@@ -4249,13 +4381,13 @@ void ComEffect::FastZSortDisplayGCT3(u32 primCount) {
             p3d::context->SetBlendMode(blendMode);
         }
 
-        p3d::context->DrawPrimBuffer(buffer);
+        FastEffectBatchDraw();
 
-        if (tri.usesSemiTrans) {
+        if (runSemiTrans) {
             p3d::context->SetBlendMode(PDDI_BLEND_NONE);
         }
 
-        buffer->Release();
+        triIndex = runEnd;
     }
 
     p3d::context->SetWorldMatrix(savedWorld);
@@ -4292,7 +4424,12 @@ void ComEffect::FastZSortDisplayGCT4(u32 primCount) {
                 drawGeo->dynamicVerts,
                 sizeof(GeoRenderVertex) * drawGeo->dynamicVertCount);
 
-    std::vector<FastSortedQuad> sortedQuads(static_cast<size_t>(fastDrawCount) * static_cast<size_t>(primCount));
+    // Reused across frames, as with the triangle path above.
+    static std::vector<FastSortedQuad> sortedQuads;
+    const size_t sortedQuadCapacity = static_cast<size_t>(fastDrawCount) * static_cast<size_t>(primCount);
+    if (sortedQuads.size() < sortedQuadCapacity) {
+        sortedQuads.resize(sortedQuadCapacity);
+    }
     u32 sortedQuadCount = 0;
 
     for (u32 drawIndex = 0; drawIndex < fastDrawCount; drawIndex++) {
@@ -4379,35 +4516,44 @@ void ComEffect::FastZSortDisplayGCT4(u32 primCount) {
         return;
     }
 
-    for (u32 i = 1u; i < sortedQuadCount; i++) {
-        const FastSortedQuad key = sortedQuads[i];
-        u32 j = i;
-        while (j > 0u && sortedQuads[j - 1u].depth < key.depth) {
-            sortedQuads[j] = sortedQuads[j - 1u];
-            j--;
-        }
-        sortedQuads[j] = key;
+    // Index sort, as with the triangle path above (a FastSortedQuad is 168 bytes).
+    static std::vector<FastSortOrder> sortedQuadOrder;
+    if (sortedQuadOrder.size() < sortedQuadCount) {
+        sortedQuadOrder.resize(sortedQuadCount);
     }
-
-    static const u16 kQuadIndices[6] = { 0, 1, 2, 2, 1, 3 };
-    const u32 format = PDDI_V_POSITION | PDDI_V_COLOUR | PDDI_V_UV | PDDI_V_TEXINFO;
+    for (u32 i = 0u; i < sortedQuadCount; i++) {
+        sortedQuadOrder[i].depth = sortedQuads[i].depth;
+        sortedQuadOrder[i].index = i;
+    }
+    std::stable_sort(sortedQuadOrder.begin(), sortedQuadOrder.begin() + sortedQuadCount,
+                     [](const FastSortOrder& a, const FastSortOrder& b) { return a.depth > b.depth; });
 
     p3d::context->SetWorldMatrix(Mat4());
     p3d::context->SetCullMode(PDDI_CULL_NONE);
-    for (u32 quadIndex = 0; quadIndex < sortedQuadCount; quadIndex++) {
-        const FastSortedQuad& quad = sortedQuads[quadIndex];
-        pddiPrimBufferDesc desc(PDDI_PRIM_TRIANGLES, format, 4u, 6u);
-        pddiPrimBuffer* buffer = p3d::device->NewPrimBuffer(desc);
-        if (!buffer) {
-            continue;
+
+    // Batched the same way as the triangle path above.
+    for (u32 quadIndex = 0; quadIndex < sortedQuadCount; ) {
+        const FastSortedQuad& first = sortedQuads[sortedQuadOrder[quadIndex].index];
+        const bool runSemiTrans = first.usesSemiTrans;
+        const u8 runMode = first.semiTransMode;
+
+        u32 runEnd = quadIndex;
+        while (runEnd < sortedQuadCount) {
+            const FastSortedQuad& quad = sortedQuads[sortedQuadOrder[runEnd].index];
+            if (quad.usesSemiTrans != runSemiTrans) break;
+            if (runSemiTrans && quad.semiTransMode != runMode) break;
+            if ((runEnd - quadIndex) * 4u + 4u > 65535u) break;
+            runEnd++;
         }
 
-        buffer->SetVertexData(quad.verts, 4u);
-        buffer->SetIndices(kQuadIndices, 6u);
+        FastEffectBatchReset();
+        for (u32 i = quadIndex; i < runEnd; i++) {
+            FastEffectBatchAddPrim(sortedQuads[sortedQuadOrder[i].index].verts, 4u);
+        }
 
-        if (quad.usesSemiTrans) {
+        if (runSemiTrans) {
             pddiBlendMode blendMode = PDDI_BLEND_ALPHA;
-            switch (quad.semiTransMode & 3u) {
+            switch (runMode & 3u) {
                 case 1: blendMode = PDDI_BLEND_ADD; break;
                 case 2: blendMode = PDDI_BLEND_SUBTRACT; break;
                 case 3: blendMode = PDDI_BLEND_PSX_QUARTER; break;
@@ -4416,13 +4562,13 @@ void ComEffect::FastZSortDisplayGCT4(u32 primCount) {
             p3d::context->SetBlendMode(blendMode);
         }
 
-        p3d::context->DrawPrimBuffer(buffer);
+        FastEffectBatchDraw();
 
-        if (quad.usesSemiTrans) {
+        if (runSemiTrans) {
             p3d::context->SetBlendMode(PDDI_BLEND_NONE);
         }
 
-        buffer->Release();
+        quadIndex = runEnd;
     }
 
     p3d::context->SetWorldMatrix(savedWorld);
@@ -5191,14 +5337,12 @@ s32 WEffect::Create() {
     frame = 0;
     vertexFrame = 0;
 
+    // PSX (WEFFECT.CPP:908) only seeds the cursor here. Decoding frame 0 as well
+    // consumes it without advancing frameIndex, so the first WEffect::Update
+    // decodes frame 0 again with the cursor left at writeCursorEnd -- one
+    // duplicated frame, and 256 entries written past the palette buffer.
     if (paletteData) {
         paletteData->InitPalette();
-        // Pre-initialize CLUT in vram.data so RefreshVRAMTexture captures the
-        // correct initial palette state after a petal reload (not stale values
-        // from the previous gameplay session).
-        if (paletteData->Update()) {
-            paletteData->TransferVram();
-        }
     }
 
     if (pathInfo) {
@@ -5356,16 +5500,22 @@ void WEffect::Display(s32 inBlockNum) {
 
     comEffect->SetFrame(frame);
 
+    // PSX calls this after Render (WEFFECT.CPP:1135) because Render only queues
+    // primitives into the ordering table -- the CLUT reaches VRAM before the OT
+    // is rasterised, so the frame draws with its own palette. Render() here
+    // rasterises immediately, so the transfer has to precede it or every frame
+    // draws with the previous frame's CLUT. Update() already filled the buffer
+    // during the logic step, so it is this frame's palette either way.
+    if (paletteData) {
+        paletteData->TransferVram();
+    }
+
     const LVector* scalePtr = hasScale ? &scale : nullptr;
     comEffect->Render(renderPos, scalePtr, &rotation, renderFlags);
 
     if (kDebugRenderUntexturedBillboard
         && (kDebugBillboardEffectHashFilter == 0u || nameCRC == kDebugBillboardEffectHashFilter)) {
         DrawDebugUntexturedBillboard(renderPos, 160.0f);
-    }
-
-    if (paletteData) {
-        paletteData->TransferVram();
     }
 }
 
@@ -5516,6 +5666,11 @@ s32 LensFlare::InitLensFlare(s32 mode, DBPath* path) {
 
         if (loaded) {
             initResult = 1;
+
+            for (s32 i = 0; i < 3; ++i) {
+                OriginalGeo* geo = flareComEffects[i].GetGeo(0);
+                if (geo) geo->cullEffectBackfaces = true;
+            }
 
             // PSX InitLensFlare stores (GetGeo(secondComEffect)+68) + 4*laneIndex,
             // with laneIndex coming from gp+0xB98 (value 4 in this build).
@@ -5704,7 +5859,7 @@ void WEffect::EnablePath(s32 enable) {
     MARKFUNCTION(0x8008BA08);
 
     if (pathInfo) {
-        pathInfo->allowMove = enable;
+        pathInfo->state = enable;
     }
 }
 
@@ -5966,10 +6121,10 @@ s32 FWEffect::SetMentor() {
                 curMentorPos = *mentorPosRef;
                 prevMentorPos = curMentorPos;
 #endif
-                LVector* soundPos = mentorLink->GetSoundPosPtr();
-                mentorOffset.x = pos.x - soundPos->x;
-                mentorOffset.y = pos.y - soundPos->y;
-                mentorOffset.z = pos.z - soundPos->z;
+                const LVector* initialPos = mentorLink->GetInitialPos();
+                mentorOffset.x = pos.x - initialPos->x;
+                mentorOffset.y = pos.y - initialPos->y;
+                mentorOffset.z = pos.z - initialPos->z;
             }
 
             canDisplay = 0;
@@ -6000,6 +6155,14 @@ s32 FWEffect::Update() {
     if (mentorPosRef) {
         prevMentorPos = curMentorPos;
         curMentorPos = *mentorPosRef;
+        // Keep following effects attached when their mentor teleports or a
+        // platform path loops; interpolating the jump draws a stray ripple.
+        constexpr s64 kMaxInterpolatedStep = 1024;
+        if (std::abs(static_cast<s64>(curMentorPos.x) - prevMentorPos.x) > kMaxInterpolatedStep
+            || std::abs(static_cast<s64>(curMentorPos.y) - prevMentorPos.y) > kMaxInterpolatedStep
+            || std::abs(static_cast<s64>(curMentorPos.z) - prevMentorPos.z) > kMaxInterpolatedStep) {
+            prevMentorPos = curMentorPos;
+        }
     }
 #endif
 
@@ -6470,9 +6633,9 @@ void LensFlare::Display(s32 inBlockNum) {
         const s32 divStep = rmDiv16i(fadeScale, ((clampSpan * 2) + 1) << 16);
 
         s32 step = divStep * clampSpan;
-        // PSX Display__9LensFlarei reads backup from *(clampPtr + lane), then
-        // writes active colour to *clampPtr in the streak loop.
-        const u32 oldColour = clampColourEntry ? clampColourEntry[kLensFlareClampColourLane] : 0;
+        // clampColourEntry already points at the centre colour lane. Save
+        // that entry rather than indexing past the five-entry colour table.
+        const u32 oldColour = clampColourEntry ? *clampColourEntry : 0;
 
         for (s32 i = -clampSpan; i < clampSpan; i++) {
             if (clampColourEntry) {
@@ -6490,7 +6653,9 @@ void LensFlare::Display(s32 inBlockNum) {
             streakPos.y += flarePos.y;
             streakPos.z += flarePos.z;
 
-            streakEffect->Render(streakPos, &streakScale, &mainRotation, trackingFlags | 6u);
+            streakEffect->Render(streakPos, &streakScale, &mainRotation, trackingFlags | 6u,
+                                 clampColourEntry ? kLensFlareClampColourLane : -1,
+                                 clampColourEntry ? *clampColourEntry : 0);
         }
 
         if (clampColourEntry) {
@@ -6875,6 +7040,10 @@ void WEffect_InitWorldEffects(DBPoint* firstPoint) {
     if (hasMentorLinks) {
         for (ccMinNode* node = g_wEffectPool.head; node; node = node->next) {
             Effects* baseEffect = static_cast<Effects*>(static_cast<ccNode*>(node));
+            // CBVEffect has no mentor.
+            if (baseEffect->effectType == 6) {
+                continue;
+            }
             WEffect* effect = static_cast<WEffect*>(baseEffect);
             if (!effect->mentorHash) {
                 continue;

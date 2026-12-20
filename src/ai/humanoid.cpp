@@ -61,6 +61,8 @@ static constexpr s32 LEDGE_TRACE_MIN_Y = 500;
 static constexpr s32 LEDGE_TRACE_MAX_Y = 750;
 static constexpr s32 LEDGE_TRACE_CLEARANCE = 1024;
 static constexpr s32 LEDGE_FLOOR_MIN_HEIGHT = 1022;
+// PSX HUMANOID.CPP case 5 loads GP+0x6D8; the original default is 250.
+static constexpr s32 FIGHTING_JOINT_5_RADIUS = 250;
 static constexpr s32 ATTACKER_WEAPON_RADIUS = 0x40;
 static constexpr s32 TARGET_TRACK_MAX_FRAME = 5;
 static constexpr s32 DIVEROLLKICK_TARGET_TRACK_MAX_FRAME = 3;
@@ -97,6 +99,7 @@ static s32 s_throwPickupReleaseForce = 0x59D8;
 // PSX gp+0x73C (0x800DD088), release-frame threshold for _TableThrow.
 static s32 s_tableThrowReleaseFrame = 0xD;
 static u32 s_humanoidSuitTraceBudget = 64;
+static u32 s_nonSTreeHumanoidModelBudget = 16;
 static constexpr s32 DROP_PICKUP_DAMAGE_THRESHOLD = 14;
 static constexpr s32 BACK_GRAB_MIN_RELATIVE_ANGLE = 5461;
 static constexpr u32 BACK_GRAB_RELATIVE_ANGLE_RANGE = 0xD8E3;
@@ -117,7 +120,9 @@ static constexpr u32 PLAYER_BACK_GRAB_KICK_ROOT_ADDRESS = 0x800CEE6Cu;
 // PSX gp+1948, data block default at 0x800DD0E8.
 static s32 freeFormFightingMode = 0;
 
-static constexpr u32 NON_BOSS_TAUNT_COOLDOWN_FRAMES = 90; // ~3s at 30fps; approximation
+// PSX gp+0x6E8 g_lastTauntDialogPlayTime / gp+0x6F8 tauntDialogPlayTimeDelay (450).
+static u32 g_lastTauntDialogPlayTime = 0;
+static constexpr u32 TAUNT_DIALOG_PLAY_TIME_DELAY = 450;
 
 #if HIGH_FPS_PLAY_PRESENTATION
 static constexpr s32 MAX_HUMANOID_RENDER_SMOOTH_STATES = 256;
@@ -138,6 +143,7 @@ struct HumanoidRenderSmoothState {
     LVector curOrient = {};
     bool animInitialized = false;
     s32 animEnum = -1;
+    s32 animLoopType = ANIM_LOOP;
     s32 prevAnimFrame = 0;
     s32 curAnimFrame = 0;
 };
@@ -325,11 +331,11 @@ static void UpdateHumanoidRenderAnimPose(HumanoidModel* model, HumanoidRenderSmo
         smoothState->curAnimFrame,
         alpha);
 
-    anim->flip->SetFrameReal(frameReal);
-    anim->flip->UpdateJoints();
+    anim->ApplyFlipPose(frameReal);
 }
 
 struct HumanoidRenderAnimPoseBackup {
+    AnimStructure* animStructure = nullptr;
     TransformFlip* flip = nullptr;
     TransformAnim* anim = nullptr;
     s32 frameReal = 0;
@@ -350,9 +356,13 @@ static HumanoidRenderAnimPoseBackup ApplyHumanoidRenderAnimPose(
         return backup;
     }
 
+    backup.animStructure = anim;
     backup.flip = anim->flip;
     backup.anim = anim->flip->anim;
-    backup.frameReal = anim->flip->frameReal;
+    // Blend2's flip holds the destination sample, not the blend clock.
+    // Restore using the clock so the saved pose gets its original blend weight.
+    backup.frameReal = anim->mode == 0 && anim->loopTypeField == ANIM_BLEND2
+        ? anim->currentFrame : anim->flip->frameReal;
     backup.valid = true;
 
     UpdateHumanoidRenderAnimPose(model, smoothState, alpha);
@@ -368,6 +378,12 @@ static void RestoreHumanoidRenderAnimPose(const HumanoidRenderAnimPoseBackup& ba
         backup.flip->anim = backup.anim;
         backup.flip->dirty = 1;
     }
+
+    if (backup.animStructure && !backup.animStructure->sequence && backup.animStructure->flip == backup.flip) {
+        backup.animStructure->ApplyFlipPose(backup.frameReal);
+        return;
+    }
+
     backup.flip->SetFrameReal(backup.frameReal);
     backup.flip->UpdateJoints();
 }
@@ -413,9 +429,15 @@ void Humanoid::AdvanceRenderInterpolationTick() {
         smoothState->curAnimFrame = currentFrame;
     }
     else {
-        smoothState->prevAnimFrame = smoothState->curAnimFrame;
+        // Blend2's clock is unrelated to the destination clip's frame number.
+        // Its last pose was field56, so interpolate from that pose when playback
+        // resumes, rather than rewinding through destination frames 5..1.
+        const bool finishedBlend = smoothState->animLoopType == ANIM_BLEND2
+            && anim->loopTypeField != ANIM_BLEND2;
+        smoothState->prevAnimFrame = finishedBlend ? anim->field56 : smoothState->curAnimFrame;
         smoothState->curAnimFrame = currentFrame;
     }
+    smoothState->animLoopType = anim->loopTypeField;
 }
 #else
 void Humanoid::ResetRenderInterpolation() {}
@@ -1216,6 +1238,8 @@ Humanoid::~Humanoid() {
 #endif
     // PSX: KillDialog, DeleteModel, DeleteRightHandObj, DeleteLeftHandObj, etc.
     KillDialog(0, 0, 512);
+    pcDestroying = true;
+    UnregisterEncounterPopulation();
     DeleteModel();
     DeleteRightHandObj();
     DeleteLeftHandObj();
@@ -1273,36 +1297,34 @@ void Humanoid::Think() {
     if (humanoidSound) {
         humanoidSound->Think();
     }
+    // PSX Think draws this every frame before checking the thing type. Keep
+    // the shared RNG stream aligned because dialogue clip selection uses it.
+    const s32 tauntRoll = (s32)rmRangedRandom(100);
     // PSX step 2-3 (0x80063834-0x80063934): boss types (Grontar/Paul/Oscar/
     // Dante/Butch) call LoadEnemyTaunts unconditionally every Think tick;
     // other types only roll for it while not AS_STAND_ANIM. PSX also gates
     // non-boss rolls on a shared last-taunt-frame cooldown (gp+0x6E8/+0x6F8)
     //
-    // PC: skip this while the actor is under explicit director/NIS control
-    if (!isDirectorControlledNis) {
-        bool isBossTypeForTaunt = false;
-        switch (thingType) {
-            case AITypes::TT_GRONTAR:
-            case AITypes::TT_PAUL:
-            case AITypes::TT_OSCAR:
-            case AITypes::TT_DANTE:
-            case AITypes::TT_BUTCH:
-                isBossTypeForTaunt = true;
-                break;
-        }
+    bool isBossTypeForTaunt = false;
+    switch (thingType) {
+        case AITypes::TT_GRONTAR:
+        case AITypes::TT_PAUL:
+        case AITypes::TT_OSCAR:
+        case AITypes::TT_DANTE:
+        case AITypes::TT_BUTCH:
+            isBossTypeForTaunt = true;
+            break;
+    }
 
-        if (isBossTypeForTaunt) {
+    if (isBossTypeForTaunt) {
+        LoadEnemyTaunts();
+    }
+    else if (!isDirectorControlledNis) {
+        const u32 currentFrame = g_time ? g_time->GetFrameCounter() : 0;
+        if (actionState != (s32)AS_STAND_ANIM
+            && tauntRoll < 20
+            && TAUNT_DIALOG_PLAY_TIME_DELAY < (currentFrame - g_lastTauntDialogPlayTime)) {
             LoadEnemyTaunts();
-        }
-        else {
-            static u32 s_lastNonBossTauntFrame = 0;
-            const u32 currentFrame = g_time ? g_time->GetFrameCounter() : 0;
-            if (actionState != (s32)AS_STAND_ANIM
-                && (s32)rmRangedRandom(100) < 20
-                && (currentFrame - s_lastNonBossTauntFrame) >= NON_BOSS_TAUNT_COOLDOWN_FRAMES) {
-                s_lastNonBossTauntFrame = currentFrame;
-                LoadEnemyTaunts();
-            }
         }
     }
 
@@ -1487,51 +1509,59 @@ void Humanoid::Draw() {
             leftHandObj->Draw();
         }
 
-        if (hm->animMatrices && hm->animMatrices->Copy()) {
-            collBboxMin.x = 175;
-            collBboxMin.y = 0;
-            collBboxMax.x = 175;
-
-            const s32* rootMatrix = hm->animMatrices->GetMatrix(0);
-            if (rootMatrix) {
-                collBboxMin.z = rootMatrix[6] - pos.y + HEAD_RISE;
-            }
-            else {
-                collBboxMin.z = HEAD_RISE;
-            }
-
-            const s32 state = actionState;
-            if ((u32)(state - 57) < 2u || state == 53 || state == AS_THROW_FREE_FALL) {
-                s32 maxRadius = 0;
-                for (u32 i = 0; i < 5; i++) {
-                    const s32* matrix = hm->animMatrices->GetMatrix(i);
-                    if (!matrix) {
-                        continue;
-                    }
-                    const s32 radius = (s32)rmMag2((f32)(matrix[5] - pos.x), (f32)(matrix[7] - pos.z));
-                    if (maxRadius < radius) {
-                        maxRadius = radius;
-                    }
-                }
-                collBboxMax.x = maxRadius;
-            }
-
-            if (state == AS_DIVE_ROLL) {
-                if (thingType != 10) {
-                    collBboxMin.z = HUMANOID_DIVE_ROLL_Y_RISE;
-                }
-            }
-            else if (state == AS_LEDGE_LATCH) {
-                if (collBboxMin.z < HUMANOID_LEDGE_LATCH_MIN_Y_RISE) {
-                    collBboxMin.z = HUMANOID_LEDGE_LATCH_MIN_Y_RISE;
-                }
-            }
-        }
+        UpdateCollisionBoundsFromJoints();
 
         return;
     }
     // No model: fallback to debug wireframe
     Thing::Draw();
+}
+
+// PSX: tail of Draw__8Humanoid.
+void Humanoid::UpdateCollisionBoundsFromJoints() {
+    HumanoidModel* hm = static_cast<HumanoidModel*>(model);
+    if (!hm || !hm->animMatrices || !hm->animMatrices->Copy()) {
+        return;
+    }
+
+    collBboxMin.x = 175;
+    collBboxMin.y = 0;
+    collBboxMax.x = 175;
+
+    const s32* rootMatrix = hm->animMatrices->GetMatrix(0);
+    if (rootMatrix) {
+        collBboxMin.z = rootMatrix[6] - pos.y + HEAD_RISE;
+    }
+    else {
+        collBboxMin.z = HEAD_RISE;
+    }
+
+    const s32 state = actionState;
+    if ((u32)(state - 57) < 2u || state == 53 || state == AS_THROW_FREE_FALL) {
+        s32 maxRadius = 0;
+        for (u32 i = 0; i < 5; i++) {
+            const s32* matrix = hm->animMatrices->GetMatrix(i);
+            if (!matrix) {
+                continue;
+            }
+            const s32 radius = (s32)rmMag2((f32)(matrix[5] - pos.x), (f32)(matrix[7] - pos.z));
+            if (maxRadius < radius) {
+                maxRadius = radius;
+            }
+        }
+        collBboxMax.x = maxRadius;
+    }
+
+    if (state == AS_DIVE_ROLL) {
+        if (thingType != 10) {
+            collBboxMin.z = HUMANOID_DIVE_ROLL_Y_RISE;
+        }
+    }
+    else if (state == AS_LEDGE_LATCH) {
+        if (collBboxMin.z < HUMANOID_LEDGE_LATCH_MIN_Y_RISE) {
+            collBboxMin.z = HUMANOID_LEDGE_LATCH_MIN_Y_RISE;
+        }
+    }
 }
 
 // PSX: Reset__8Humanoid (HUMANOID.CPP:513)
@@ -1551,6 +1581,7 @@ void Humanoid::Reset() {
     // PSX: flags |= 4 (needs activation), flags &= ~0x100
     flags |= TF_NEEDS_ACTIVATION;
     flags &= ~TF_BIT8;
+    RegisterEncounterPopulation();
 }
 
 // PSX: Activate__8Humanoid (HUMANOID.CPP:760)
@@ -1885,23 +1916,26 @@ void Humanoid::CreateModel(const char* name) {
         hm->backPtr = this;
     }
 
-    if (field452 != 0 && activeZone) {
-        activeZone->AddHumanoidToOverlordMembers(this);
+    // PC: display-only models get gameplay state on promotion.
+    if (!pcVisualModelOnly) {
+        CreateGameplayState();
     }
-
-    if (!behaviour) {
-        behaviour = new Behaviour(this, thingType, field452);
-    }
-
-    field444 = 1;
 
     // PSX: calls Thing::CreateModel which does the LevelManager lookup
     Thing::CreateModel(name);
 
     // PSX: ApplyAnimToModel(thingType, 0, 2, 0, 0) then InitSemiTransMode
     Model* m = static_cast<Model*>(model);
-    if (m) {
-        SModel* sm = static_cast<SModel*>(m);
+    SModel* sm = dynamic_cast<SModel*>(m);
+    if (m && !sm && s_nonSTreeHumanoidModelBudget > 0) {
+        LOG("[Humanoid::CreateModel] Non-STree model attached to humanoid thingType=%u name=%s drawableType=%d",
+            thingType,
+            GetName() ? GetName() : "null",
+            m->drawableType);
+        s_nonSTreeHumanoidModelBudget--;
+    }
+
+    if (sm) {
         m->ApplyAnimToModel(thingType, 0, 2, 0, 0);
         sm->SetupModelCallbacks();
         m->SetAnim(22, 0, 1, 0);
@@ -1921,8 +1955,7 @@ void Humanoid::CreateModel(const char* name) {
     orientation = spawnOrientation;
     faceAngle = spawnOrientation.y;
 
-    if (m) {
-        SModel* sm = static_cast<SModel*>(m);
+    if (sm) {
         sm->scale = GetCharSubTypeScale(characterSubType);
 
         if (m->drawableType == 2 && m->drawable) {
@@ -1945,14 +1978,115 @@ void Humanoid::CreateModel(const char* name) {
     CreateSound();
 }
 
-// PSX: DeleteModel__8Humanoid (HUMANOID.CPP:910)
-void Humanoid::DeleteModel() {
-    MARKFUNCTION(0x80063514);
-    Thing::DeleteModel();
+// PC: Bookkeeping for authored and generated encounter members.
+void Humanoid::RegisterEncounterPopulation() {
+    if (thingType == AITypes::TT_PLAYER || field452 == 0 || !activeZone ||
+        !IsActiveZoneStillRegistered(activeZone)) {
+        return;
+    }
 
+    if (!encounterPopulationRegistered) {
+        activeZone->RegisterEncounterHumanoid(this);
+        encounterPopulationRegistered = true;
+        encounterPopulationResolved = false;
+    }
+    else if (encounterPopulationResolved) {
+        activeZone->RegisterEncounterHumanoid(this);
+        encounterPopulationResolved = false;
+    }
+}
+
+void Humanoid::ResolveEncounterPopulation() {
+    if (!encounterPopulationRegistered || encounterPopulationResolved) {
+        return;
+    }
+
+    if (activeZone && IsActiveZoneStillRegistered(activeZone)) {
+        activeZone->ResolveEncounterHumanoid(this);
+    }
+    encounterPopulationResolved = true;
+}
+
+void Humanoid::UnregisterEncounterPopulation() {
+    if (!encounterPopulationRegistered) {
+        return;
+    }
+
+    ResolveEncounterPopulation();
+    encounterPopulationRegistered = false;
+}
+
+// PSX: the zone-member and Behaviour part of CreateModel__8HumanoidPCc (0x800632B4).
+void Humanoid::CreateGameplayState() {
+    if (field452 != 0 && activeZone && IsActiveZoneStillRegistered(activeZone)) {
+        activeZone->AddHumanoidToOverlordMembers(this);
+    }
+
+    if (!behaviour) {
+        behaviour = new Behaviour(this, thingType, field452);
+        if (field444 != 0) {
+            behaviour->handlerThisOffset = 0;
+            behaviour->handlerDispatch = -1;
+            behaviour->handler = (spawnCount != 0) ? Behaviour::Idle : Behaviour::NDMS;
+        }
+        field444 = 1;
+    }
+}
+
+// PSX: the zone-member and Behaviour part of DeleteModel__8Humanoid (0x80063514).
+void Humanoid::DestroyGameplayState() {
     // Host safety: AI teardown can clear activeZoneList before humanoids are destroyed.
     if (field452 != 0 && activeZone && IsActiveZoneStillRegistered(activeZone)) {
         activeZone->RemoveHumanoidFromOverlordMembers(this);
+    }
+
+    // PC: the player's Behaviour is never rebuilt.
+    if (behaviour && this != Player::s_player) {
+        spawnCount = (behaviour->handlerDispatch == -1 && behaviour->handler == Behaviour::Idle) ? 1 : 0;
+        delete behaviour;
+        behaviour = nullptr;
+    }
+}
+
+void Humanoid::OnVisualModelPromoted() {
+    CreateGameplayState();
+}
+
+void Humanoid::OnVisualModelDemoted() {
+    DestroyGameplayState();
+    flags2 &= ~8u;
+
+    Model* m = static_cast<Model*>(model);
+    if (m) {
+        m->SetAnim(22, 0, 1, 0);
+    }
+    SetActionState((field364 != 0) ? (u32)field364 : (u32)AS_STAND_ANIM, 0);
+    orientation = spawnOrientation;
+    faceAngle = spawnOrientation.y;
+}
+
+// PSX: DeleteModel__8Humanoid (HUMANOID.CPP:910)
+void Humanoid::StopStunEffect() {
+    GEffect_RequestStop(stunEffect, stunEffectPosRef);
+    stunEffect = nullptr;
+    stunEffectPosRef = nullptr;
+}
+
+void Humanoid::DeleteModel() {
+    MARKFUNCTION(0x80063514);
+    // Stun effect points into our matrices, kill it first.
+    StopStunEffect();
+    const bool wasVisualOnly = pcVisualModelOnly;
+    Thing::DeleteModel();
+
+    if (!wasVisualOnly) {
+        DestroyGameplayState();
+    }
+
+    // PSX: SetActionState(0, 0), then clear flags2 bit 3.
+    if (!pcDestroying && this != Player::s_player) {
+        SetActionState(AS_INACTIVE_IDLE, 0);
+        flags2 &= ~8u;
     }
 
     ReleaseSound();
@@ -2189,6 +2323,7 @@ void Humanoid::HandleCollision(Thing* other, s32 damage, ...) {
     }
 
     if (oldState == AS_STUNNED && animControl != 0) {
+        StopStunEffect();
         animControl = 0;
     }
 
@@ -2434,6 +2569,8 @@ void Humanoid::AnalyzeMesh(DBRoot* root) {
         behaviourNameHash = subTypeBehaviourHash;
     }
 
+    RegisterEncounterPopulation();
+
     if (thingType == 2) {
         s32 activeZonePathCount = 0;
         s32 activeZoneSubZoneCount = 0;
@@ -2578,6 +2715,7 @@ void Humanoid::SetActionState(u32 state, s32 param) {
 
             if (PlayDialogBasedOnPriority(0, 55) != 0) {
                 flags2 |= 0x80u;
+                g_lastTauntDialogPlayTime = g_time ? g_time->GetFrameCounter() : 0;
             }
 
             if (model) {
@@ -2646,21 +2784,12 @@ void Humanoid::SetActionState(u32 state, s32 param) {
             field348 = 8;
             break;
         case AS_DIVE_ROLL:
-            // State 12 is player dive-roll; non-player callers are normalized to strafe.
-            if (this != static_cast<Humanoid*>(Player::s_player)) {
-                state = AS_STRAFE;
-                field344 = 0;
-                stateDispatch = SD_STRAFE;
-                field348 = 8;
-                break;
-            }
             field344 = 0;
             stateDispatch = SD_DIVE_ROLL_CHAIN;
             field348 = 8;
             if (model) {
                 Model* m = static_cast<Model*>(model);
                 m->SetAnim(24, param, 1, 0);
-                SetCallNextActionCallback(m);
             }
             field488 = 0;
             break;
@@ -2998,6 +3127,11 @@ void Humanoid::SetActionState(u32 state, s32 param) {
             }
             break;
         case AS_SPIN_BACK:
+            // PSX: when Jackie enters state 56, preload his "hurt" line
+            // (dialog 28, priority 0x35) for playback during get-up.
+            if (this == static_cast<Humanoid*>(Player::s_player)) {
+                LoadDialog(0x1C, 0x35);
+            }
             combatFlag = 0;
             if (model) {
                 Model* m = static_cast<Model*>(model);
@@ -3014,6 +3148,10 @@ void Humanoid::SetActionState(u32 state, s32 param) {
             }
             break;
         case AS_FLYING_BACK:
+            // PSX: state 57 preloads the same player-only "hurt" line.
+            if (this == static_cast<Humanoid*>(Player::s_player)) {
+                LoadDialog(0x1C, 0x35);
+            }
             if (model) {
                 Model* m = static_cast<Model*>(model);
                 m->SetAnim(14, param, 1, 0);
@@ -3048,6 +3186,10 @@ void Humanoid::SetActionState(u32 state, s32 param) {
             break;
         case AS_STUNNED:
         {
+            if (this == static_cast<Humanoid*>(Player::s_player)) {
+                LoadDialog(30, 0x35);
+                PlayDialog(30, 30);
+            }
             field468 = HUMANOID_STUN_DURATION;
             animControl = 0;
             LOG("[EffectsParity] Enter AS_STUNNED thingType=%u\n", static_cast<u32>(thingType));
@@ -3085,6 +3227,8 @@ void Humanoid::SetActionState(u32 state, s32 param) {
                     if (effect) {
                         // Keep PSX-style nonzero token semantics in the +224 s32 slot.
                         animControl = 1;
+                        stunEffect = effect;
+                        stunEffectPosRef = effectPosRef;
                     }
                     else {
                         animControl = 0;
@@ -3351,6 +3495,7 @@ void Humanoid::Kill() {
     }
 
     flags |= TF_DEAD;
+    ResolveEncounterPopulation();
 }
 
 // PSX: Killed__8Humanoid (HUMANOID.CPP:9440)
@@ -3363,6 +3508,7 @@ void Humanoid::Killed() {
     }
 
     flags |= TF_DEAD;
+    ResolveEncounterPopulation();
 }
 
 // PSX: GetStraifPhase__8Humanoid (HUMANOID.CPP:9476, 0x8006CF7C)
@@ -3402,8 +3548,10 @@ s32 Humanoid::GetStraifPhase() {
     }
 
     if (animWord2C == 1) {
+        // PSX: keep reverse strafe active until it returns to frame 0;
+        // only then use loopCount to decide whether another reverse pass runs.
         if (animHalf3E != 0) {
-            return 0;
+            return 1;
         }
         return (animWord54 < 2) ? 1 : 0;
     }
@@ -4001,7 +4149,7 @@ void Humanoid::_Stand() {
 
         case 5:
             FaceAngleY(faceAngle, 0);
-            SetActionState(AS_STRAFE, 0);
+            SetActionState(AS_DIVE_ROLL, 0);
             return;
 
         case 6:
@@ -4367,10 +4515,10 @@ void Humanoid::_Run() {
         return;
     }
 
-    // Strafe (bit 5) -> face and strafe
+    // Dive-roll action (bit 5) -> face and enter action state 12.
     if (sd & 0x0020) {
         FaceAngleY(faceAngle, 0);
-        SetActionState(AS_STRAFE, 0);
+        SetActionState(AS_DIVE_ROLL, 0);
     }
 }
 
@@ -4498,11 +4646,11 @@ void Humanoid::_Straif() {
         return;
     }
 
-    // Strafe (bit 5) -> face + strafe
+    // Dive-roll action (bit 5) -> face and enter action state 12.
     if (sd & 0x0020) {
         FaceAngleY(faceAngle, 0);
         ReleaseTarget();
-        SetActionState(AS_STRAFE, 0);
+        SetActionState(AS_DIVE_ROLL, 0);
         return;
     }
 
@@ -5501,9 +5649,8 @@ void Humanoid::_Stunned() {
         // Stun expired
         field468 = 0;
 
-        // PSX: if animControl target exists, signal and clear
         if (animControl != 0) {
-            // PSX: *(animControl + 108) = 1 — signal stun target complete
+            StopStunEffect();
             animControl = 0;
         }
 
@@ -5513,6 +5660,7 @@ void Humanoid::_Stunned() {
     // PSX: death check (health == 0)
     if (health <= 0) {
         if (animControl != 0) {
+            StopStunEffect();
             animControl = 0;
         }
         SetActionState(AS_DEAD, 0);
@@ -6391,7 +6539,7 @@ s32 Humanoid::ProcessFightingMoveStrikeJoint(
         attack.radiusA = hm->attackFootRadius;
         break;
     case 5:
-        attack.radiusA = ATTACKER_WEAPON_RADIUS;
+        attack.radiusA = FIGHTING_JOINT_5_RADIUS;
         break;
     default:
         attack.radiusA = 0;

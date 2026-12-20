@@ -48,6 +48,7 @@
 #include "pc/settings.h"
 #include "radlib/rtask.h"
 #include "pc/textmgr.h"
+#include "pc/autotest.h"
 #include "extra/version.h"
 
 #include <thread>
@@ -320,8 +321,8 @@ static void ProcessHandlerList(ccMinList& list) {
 }
 
 static void UpdateSpatialAudioListener() {
-    // PSX updates the 3D audio listener from player/camera every gameplay frame.
-    // PC derives the listener from the current camera inside the sound backend.
+    // PSX updates the 3D audio listener from player position and camera yaw.
+    // The PC sound backend reads those same live values when refreshing audio.
     rsEvent(21, 0, 0, 0);
 }
 
@@ -375,6 +376,11 @@ static void CaptureHumanoidAttackJointsLoop(ccList& list) {
         if (hm && hm->animMatrices) {
             hm->animMatrices->Swap();
             hm->CaptureAttackJointMatrices();
+
+            // PSX did this in Draw right after the capture.
+            Humanoid* humanoid = static_cast<Humanoid*>(thing);
+            humanoid->attackJointIndex = -1;
+            humanoid->UpdateCollisionBoundsFromJoints();
         }
     }
 }
@@ -479,7 +485,9 @@ void Game::DrawEverythingHandlerCB(Handler*) {
 
     if (g_director) {
 #if HIGH_FPS_PLAY_PRESENTATION
-        const bool isPlayRenderOnlyFrame = (g_game && g_game->GetState() == GameState::Play && g_time && !g_time->DidPlayLogicStepThisFrame());
+        const bool usesFixedLogicStep = g_game
+            && (g_game->GetState() == GameState::Play || g_game->GetState() == GameState::EndLevelLoop);
+        const bool isPlayRenderOnlyFrame = (usesFixedLogicStep && g_time && !g_time->DidPlayLogicStepThisFrame());
         if (!isPlayRenderOnlyFrame)
 #endif
         g_director->updateVramAnims();
@@ -580,14 +588,12 @@ static bool PumpMenuFadeFrame(f64 frameStart) {
 void Game::MenuFade() {
     MARKFUNCTION(0x80029E34);
 
-    // Safety bound: if the dialogue gate never clears (e.g. a stuck load
-    // state), don't hang the game forever waiting for it - proceed with
-    // the fade anyway after a couple of seconds.
-    constexpr f64 kMaxDialogWaitSec = 2.0;
+    // Safety bound only; must exceed the longest dialog line.
+    constexpr f64 kMaxDialogWaitSec = 15.0;
     const f64 dialogWaitStart = Time::GetTimeInSeconds();
     while (jcsIsPlaying()) {
         if (Time::GetTimeInSeconds() - dialogWaitStart > kMaxDialogWaitSec) {
-            LOG("[Game] MenuFade: jcsIsPlaying() stuck past %.1fs, proceeding with fade anyway", kMaxDialogWaitSec);
+            LOG_ALWAYS("[Game] MenuFade: jcsIsPlaying() stuck past %.1fs, proceeding with fade anyway", kMaxDialogWaitSec);
             break;
         }
         const f64 frameStart = Time::GetTimeInSeconds();
@@ -744,7 +750,7 @@ void Game::SetState(GameState s) {
         }
     }
 
-    LOG("[Game] State: %d -> %d", static_cast<int>(prevState), static_cast<int>(state));
+    LOG_ALWAYS("[Game] State: %d -> %d", static_cast<int>(prevState), static_cast<int>(state));
 }
 
 bool Game::gsNullState(Game*) {
@@ -770,6 +776,17 @@ bool Game::gsIntroState(Game* game) {
         g_psxDiscExtractor->Init();
     }
 #endif
+
+    if (AutoTest_IsEnabled()) {
+        if (!PsxDiscExtractor::AreAssetsPresent()) {
+            AutoTest_Fail(10, "game data missing");
+            return true;
+        }
+        game->assetCheckDone = true;
+        game->autosaveNoticeShown = true;
+        game->SetState(GameState::Init);
+        return true;
+    }
 
 #if SKIP_INTRO
     // Only skips the legal-splash presentation, not the asset check below - a build with
@@ -882,6 +899,13 @@ bool Game::gsIntroState(Game* game) {
                     if (g_sound) {
                         g_sound->SetupSound();
                     }
+
+                    // Same for behave.txt and the fonts.
+                    if (g_ai && !g_ai->behaviourList.head) {
+                        g_ai->ParseBehaviourAttribScript();
+                    }
+
+                    InitXconFSImage();
                 }
             }
             return true;
@@ -1061,6 +1085,11 @@ bool Game::gsTitleState(Game* game) {
     game->titleFadeType = 0;
 
     game->SetState(GameState::TitleLoop);
+
+    if (AutoTest_IsEnabled()) {
+        g_selectedLevel = (s16)AutoTest_GetLevelIndex();
+        game->titleAutoStart = true;
+    }
 
     if (g_inputManager) {
         const s16* titleMode = TitleControlModeArray();
@@ -1356,7 +1385,7 @@ bool Game::gsOpenFEState(Game* game) {
     if (g_selectedLevel != -1) {
         World* world = game->GetWorld();
         if (world) {
-            world->SetTargetLevelPetal((u32)g_selectedLevel, 0);
+            world->SetTargetLevelPetal((u32)g_selectedLevel, AutoTest_IsEnabled() ? (u32)AutoTest_GetPetalIndex() : 0);
         }
         if (g_time) {
             g_time->frameCounter = 0;
@@ -1432,8 +1461,8 @@ bool Game::gsPrePlayState(Game* game) {
     }
 
     // PSX: rsEvent(21, player+28, theCamera+384, 0) - set 3D audio listener
-    // The args are pointers to player position and camera matrix for 3D audio.
-    // On PC we pass zeros - audio spatialization not yet wired.
+    // The PSX args are pointers to player position and camera yaw. The PC
+    // backend reads the corresponding live values from Player and Camera.
     rsEvent(21, 0, 0, 0);
 
     // PSX: if CheckpointInfo::IsValid(player+636): theCamera->lookAtMode = 1
@@ -2152,9 +2181,6 @@ bool Game::gsDetermineNextGameState(Game* game) {
             game->SetState(GameState::EndGame);
         }
         else {
-            if (World* world = game->GetWorld()) {
-                world->RequestPlayerResetOnLoad();
-            }
             game->SetState(GameState::QueuePetalLoad);
         }
     }
@@ -2304,6 +2330,10 @@ void Game::PlayMovie(const char* name, s32 skippable, s32 unloadLevel) {
         if (world) {
             world->Unload();
         }
+    }
+
+    if (AutoTest_IsEnabled()) {
+        return;
     }
 
     // PSX: rsEvent(4, 24, 0, 0) -- SetSFXVol(24)

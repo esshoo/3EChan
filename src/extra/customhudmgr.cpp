@@ -1632,7 +1632,10 @@ void CustomHudMgr::DrawGameplayHud(const HUD& hud) {
         m_foeAnimTarget = nullptr;
     }
 
-    if (hud.visible || hud.takes.isPlaying || hud.dragon.isPlaying) {
+    // The original HUD's status-display toggle controls the dragon and lives
+    // counters. The custom inventory card also contains the level timer, so
+    // follow the same state for the whole card.
+    if (hud.dragonShowState && (hud.visible || hud.takes.isPlaying || hud.dragon.isPlaying)) {
         DrawInventoryCard(hud);
     }
 
@@ -2167,7 +2170,11 @@ void CustomHudMgr::DrawDestinationBanner(const HUD& hud) const {
         const s32 candidate = world->LevelIDToIndex(currentLevel);
         if (candidate >= 0 && world->GetLevelIDFromIndex((u32)candidate) == currentLevel) {
             levelIndex = candidate;
-            levelName = world->GetLevelNameFromIndex((u32)levelIndex);
+            const char* zoneToken = GetSpecialLocationToken(currentLevel);
+            levelName = zoneToken ? g_customText.GetString(zoneToken) : nullptr;
+            if (!levelName || !levelName[0]) {
+                levelName = world->GetLevelNameFromIndex((u32)levelIndex);
+            }
         }
     }
 

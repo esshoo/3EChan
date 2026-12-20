@@ -321,6 +321,11 @@ void Behaviour::SetAIHandler(u32 handlerType) {
     nextHandlerDispatch = 0;
     nextHandler = nullptr;
 
+    // PC: behave.txt may not exist yet when AI opens.
+    if (g_ai && !g_ai->behaviourList.head) {
+        g_ai->ParseBehaviourAttribScript();
+    }
+
     const u32 behaviourHash = owner ? owner->behaviourNameHash : 0;
     if (g_ai && behaviourHash != 0) {
         animConfigPtr = static_cast<BehaviourAttrib*>(g_ai->behaviourList.FindNodeCRC(behaviourHash));
@@ -760,7 +765,7 @@ void Behaviour::GrontarDMS(Behaviour* self) {
         return;
     }
 
-    const s32 distanceToPlayer = owner->DistanceFromPointXZ(player->pos);
+    const s32 distanceToPlayer = owner->DistanceFromPoint(player->pos);
     if ((u32)(owner->actionState - 0x20) >= 5u) {
         self->comboScriptIndex = -1;
         self->comboScriptCursor = 0;
@@ -778,13 +783,31 @@ void Behaviour::GrontarDMS(Behaviour* self) {
         comboStateB = 0;
     };
 
-    if (!self->InActiveZone() && distanceToPlayer >= ThreeChanBoss::ResolveGrontarFarRange(GRONTAR_FAR_ATTACK_DIST)) {
+    if (!self->InActiveZone()) {
+        if (distanceToPlayer < ThreeChanBoss::ResolveGrontarCloseRange(GRONTAR_CLOSE_ATTACK_DIST)
+            && !IsPlayerAggressiveCombatState(player->actionState)) {
+            const s32 playerInField = IsPointInFieldOf(player->pos, owner->pos, owner->orientation.y, 0x2AAA, 0x2AAA);
+            const s32 randomAction = (s32)rmRangedRandom(100);
+            if (playerInField != 0 && randomAction < 75) {
+                owner->RequestAction(15);
+            }
+            else {
+                self->ComplexAttack();
+            }
+
+            resetComboState();
+            return;
+        }
+
         LVector zoneCenter = {};
         owner->activeZone->GetActiveZoneCenterPoint(zoneCenter);
+        // _Straif captures faceAngle as the movement heading, then turns
+        // toward field256 while strafe-moving. Keep Jackie as that target and
+        // use the zone center only for the captured movement heading.
         owner->SetTarget(player);
         owner->FacePointDesired(zoneCenter);
-        owner->moveSpeed = (s16)self->animConfigPtr->runningSpeed;
-        owner->RequestAction(2);
+        owner->moveSpeed = (s16)self->animConfigPtr->strafingSpeed;
+        owner->RequestAction(6);
 
         resetComboState();
         return;
@@ -811,7 +834,7 @@ void Behaviour::GrontarDMS(Behaviour* self) {
     }
 
     if (distanceToPlayer < ThreeChanBoss::ResolveGrontarFarRange(GRONTAR_FAR_ATTACK_DIST)) {
-        if (player->actionState == (s32)AS_STRAFE) {
+        if (player->actionState == (s32)AS_DIVE_ROLL) {
             owner->RequestAction(7);
             resetComboState();
             return;
@@ -867,23 +890,25 @@ void Behaviour::GrontarDMS(Behaviour* self) {
             return;
         }
 
-        owner->moveSpeed = (s16)self->animConfigPtr->runningSpeed;
-        owner->RequestAction(2);
+        owner->RequestAction(1);
         return;
     }
 
-    s32 playerInField = 0;
     if (player->actionState == (s32)AS_STRAFE || player->actionState == (s32)AS_RUN) {
-        playerInField = IsPointInFieldOf(player->pos, owner->pos, owner->orientation.y, 0x1555, 0x1555);
+        // PSX IsInMyDesiredFieldOf(player, owner, ...): check Grontar against
+        // Jackie's desired facing, then leave the current action unchanged
+        // when the 20% roll misses.
+        if (IsPointInFieldOf(owner->pos, player->pos, player->faceAngle, 0x1555, 0x1555)) {
+            if ((s32)rmRangedRandom(100) >= 20) {
+                return;
+            }
+
+            owner->RequestAction(14);
+            return;
+        }
     }
 
-    if (playerInField != 0 && (s32)rmRangedRandom(100) < 20) {
-        owner->RequestAction(14);
-        return;
-    }
-
-    owner->moveSpeed = (s16)self->animConfigPtr->runningSpeed;
-    owner->RequestAction(2);
+    owner->RequestAction(1);
 }
 
 // PSX: _PaulDMS__9Behaviour (BEHAVEB.CPP:950, 0x8001D7CC)
@@ -1351,13 +1376,13 @@ void Behaviour::OscarDMS(Behaviour* self) {
         return;
     }
 
-    // PSX: this wall probe's navDecision==2 comparison reuses $v0 left over
-    // from the floor-delta range check above (always 0 here), not a fresh
-    // load of the sentinel 2 like the earlier navDecision branch has. So in
-    // the shipped binary this branch is dead code -- it always takes the
-    // +0x4000/+0x6000 probe, regardless of navDecision. Confirmed in both
-    // OscarDMS (0x8001E6E8) and OscarHenchmanDMS (0x8001ECEC).
-    if (wallCheck(owner, ownerFacing + 0x4000) != 0 || wallCheck(owner, ownerFacing + 0x6000) != 0) {
+    // PSX at 0x8001E6E8: the floor-range branch's delay slot loads 2 before
+    // this navDecision comparison, so the selected side is live. The old
+    // port always probed the + side, even when navDecision selected -.
+    const s32 wallCheckSide = self->navDecision == 2 ? -0x4000 : 0x4000;
+    const s32 wallCheckFarSide = self->navDecision == 2 ? -0x6000 : 0x6000;
+    if (wallCheck(owner, ownerFacing + wallCheckSide) != 0
+        || wallCheck(owner, ownerFacing + wallCheckFarSide) != 0) {
         owner->FaceThingDesired(player);
         owner->RequestAction(0x15);
         return;
@@ -1430,12 +1455,14 @@ void Behaviour::OscarHenchmanDMS(Behaviour* self) {
 
     const s32 ownerFacing = owner->orientation.y;
     const s32 ownerToPlayerFacing = PsxClipAngle360(ownerFacing - player->orientation.y);
-    const s32 forwardPressure = ((u32)(ownerToPlayerFacing - OSCAR_HENCH_ANGLE_WINDOW_START)
-                                 <= (u32)ThreeChanBoss::ResolveOscarHenchmanWindow(OSCAR_HENCH_ANGLE_WINDOW_RANGE))
-        ? 1
-        : 0;
+    // PSX 0x8001E97C: the wide angle window updates navDecision and falls
+    // through to the circling/ComplexAttack path. Direct pressure is the
+    // narrow range outside that window; the previous port had this reversed.
+    const bool inCirclingAngleWindow =
+        (u32)(ownerToPlayerFacing - OSCAR_HENCH_ANGLE_WINDOW_START)
+        <= (u32)ThreeChanBoss::ResolveOscarHenchmanWindow(OSCAR_HENCH_ANGLE_WINDOW_RANGE);
 
-    if (forwardPressure == 0) {
+    if (inCirclingAngleWindow) {
         self->navDecision = (ownerToPlayerFacing > 0x8000) ? 2 : 3;
     }
 
@@ -1454,7 +1481,7 @@ void Behaviour::OscarHenchmanDMS(Behaviour* self) {
         return;
     }
 
-    if (forwardPressure != 0) {
+    if (!inCirclingAngleWindow) {
         if (distanceToPlayer <= ThreeChanBoss::ResolveOscarCloseRange(OSCAR_CLOSE_DIST)) {
             if (bossOscar && bossOscar->actionState == (s32)AS_COMBAT_IDLE) {
                 owner->RequestAction(1);
@@ -1539,13 +1566,13 @@ void Behaviour::OscarHenchmanDMS(Behaviour* self) {
         return;
     }
 
-    // PSX: this wall probe's navDecision==2 comparison reuses $v0 left over
-    // from the floor-delta range check above (always 0 here), not a fresh
-    // load of the sentinel 2 like the earlier navDecision branch has. So in
-    // the shipped binary this branch is dead code -- it always takes the
-    // +0x4000/+0x6000 probe, regardless of navDecision. Confirmed in both
-    // OscarDMS (0x8001E6E8) and OscarHenchmanDMS (0x8001ECEC).
-    if (wallCheck(owner, ownerFacing + 0x4000) != 0 || wallCheck(owner, ownerFacing + 0x6000) != 0) {
+    // PSX at 0x8001ECEC: the floor-range branch's delay slot loads 2 before
+    // this navDecision comparison, so the selected side is live. The old
+    // port always probed the + side, even when navDecision selected -.
+    const s32 wallCheckSide = self->navDecision == 2 ? -0x4000 : 0x4000;
+    const s32 wallCheckFarSide = self->navDecision == 2 ? -0x6000 : 0x6000;
+    if (wallCheck(owner, ownerFacing + wallCheckSide) != 0
+        || wallCheck(owner, ownerFacing + wallCheckFarSide) != 0) {
         owner->FaceThingDesired(player);
         owner->RequestAction(0x15);
         return;
@@ -2133,7 +2160,8 @@ void Behaviour::Idle(Behaviour* self) {
 
     if (owner->field412 != 0) {
         Model* model = static_cast<Model*>(owner->model);
-        const s32 modelGate = model ? ((s32)model->modelFlags >> 4) : 0;
+        // PSX 0x80075750: only bit 4 (srl 4, then and with the 0/1 flag).
+        const s32 modelGate = model ? (((s32)model->modelFlags >> 4) & 1) : 0;
         active = active && (modelGate != 0);
     }
 
@@ -2213,7 +2241,8 @@ void Behaviour::GetBackIntoActiveZone(Behaviour* self) {
             }
             else {
                 self->owner->FaceThingDesired(player);
-                self->owner->moveSpeed = 0x5A;
+                // PSX 0x80077854: writes owner+0x13C (the taunt animation), not the move speed.
+                self->owner->field316 = 0x5A;
                 self->owner->RequestAction(0x15);
             }
             return;
@@ -2564,7 +2593,8 @@ void Behaviour::ComplexAttack() {
             else {
                 owner->moveSpeed = (s32)(s16)animConfigPtr->strafingSpeed;
                 owner->SetDesiredMoveDirection(owner->faceAngle + 0x8000);
-                owner->SetTarget(nullptr);
+                // PSX 0x80074AEC: keeps the player as target while backing off.
+                owner->SetTarget(Player::s_player);
                 owner->RequestAction(6);
                 return;
             }
@@ -2596,7 +2626,8 @@ void Behaviour::BackoffAndTaunt(Behaviour* b) {
 
     b->owner->FaceThingDesired(Player::s_player);
 
-    const s32 state = b->owner->actionState;
+    // PSX 0x80075820: this tests the thing type (lhu owner+0x18), not the action state.
+    const s32 state = (s32)b->owner->thingType;
     const bool stateAllowsDistanceChecks =
         state == 10 || state == 12 || state == 13 || state == 15 || state == 17;
 
@@ -2610,7 +2641,7 @@ void Behaviour::BackoffAndTaunt(Behaviour* b) {
                 b->navDecisionCounter++;
                 b->owner->moveSpeed = (s32)(s16)b->animConfigPtr->strafingSpeed;
                 b->owner->SetDesiredMoveDirection(b->owner->faceAngle + 0x8000);
-                b->owner->SetTarget(nullptr);
+                b->owner->SetTarget(Player::s_player);
                 b->owner->RequestAction(6);
                 return;
             }
@@ -2630,7 +2661,7 @@ void Behaviour::BackoffAndTaunt(Behaviour* b) {
         if (distToPlayer < 1500 && floorDelta < NDMS_FLOOR_SAFE_DELTA_THRESHOLD && wallBlocked == 0) {
             b->owner->moveSpeed = (s32)(s16)b->animConfigPtr->strafingSpeed;
             b->owner->SetDesiredMoveDirection(b->owner->faceAngle + 0x8000);
-            b->owner->SetTarget(nullptr);
+            b->owner->SetTarget(Player::s_player);
             b->owner->RequestAction(6);
             return;
         }
@@ -2687,7 +2718,7 @@ void Behaviour::BackOutOfTheFight(Behaviour* b) {
             b->navDecisionCounter++;
             b->owner->moveSpeed = (s32)(s16)b->animConfigPtr->strafingSpeed;
             b->owner->SetDesiredMoveDirection(b->owner->faceAngle + 0x8000);
-            b->owner->SetTarget(nullptr);
+            b->owner->SetTarget(Player::s_player);
             b->owner->RequestAction(6);
             return;
         }
@@ -2759,7 +2790,7 @@ void Behaviour::NDMS(Behaviour* b) {
         b->nextHandlerThisOffset = 0;
         b->nextHandlerDispatch = -1;
         b->nextHandler = NDMS;
-        b->currentPathNodeIndex = 0;
+        b->navDecisionCounter = 0;
         b->handlerThisOffset = 0;
         b->handlerDispatch = -1;
         b->handler = BackoffAndTaunt;
@@ -2786,11 +2817,14 @@ void Behaviour::NDMS(Behaviour* b) {
     }
 
     b->ndmsThinkCounter++;
-    if (b->ndmsThinkCounter > b->ndmsThinkDelay) {
+    // PSX 0x80075E68: rerolls once the counter reaches the delay (slt counter, delay).
+    if (b->ndmsThinkCounter >= b->ndmsThinkDelay) {
         b->ndmsThinkCounter = 0;
         b->ndmsThinkDelay = (s32)b->animConfigPtr->minThinkFreq
             + (s32)rmRangedRandom((u32)((s32)b->animConfigPtr->maxThinkFreq - (s32)b->animConfigPtr->minThinkFreq));
         b->ndmsThinkDelay = ThreeChanCombat::ResolveThinkDelay(owner, b->ndmsThinkDelay);
+        // PSX 0x80075EA0: a fourth roll whose result is discarded.
+        rmRangedRandom(100);
         randomCircling = (s32)rmRangedRandom(100);
         randomDistancing = (s32)rmRangedRandom(100);
         randomAggression = (s32)rmRangedRandom(100);
@@ -2809,7 +2843,8 @@ void Behaviour::NDMS(Behaviour* b) {
             dy = -dy;
         }
 
-        if (dy <= NDMS_HEIGHT_DELTA_THRESHOLD
+        // PSX: player well above/below but horizontally within attackingDist.
+        if (dy > NDMS_HEIGHT_DELTA_THRESHOLD
             && owner->DistanceFromPointXZ(player->pos) <= REJOIN_ACTIVE_ZONE_PLAYER_DIST_THRESHOLD) {
             if (randomAggression - 20 < ThreeChanCombat::ResolveAttackFrequency(owner, (s32)b->animConfigPtr->attackFreq)) {
                 decision = 6;
@@ -2854,7 +2889,8 @@ void Behaviour::NDMS(Behaviour* b) {
             dy = -dy;
         }
 
-        if (dy <= NDMS_HEIGHT_DELTA_THRESHOLD
+        // PSX: player well above/below but horizontally within attackingDist.
+        if (dy > NDMS_HEIGHT_DELTA_THRESHOLD
             && owner->DistanceFromPointXZ(player->pos) <= REJOIN_ACTIVE_ZONE_PLAYER_DIST_THRESHOLD) {
             if (randomAggression - 20 < ThreeChanCombat::ResolveAttackFrequency(owner, (s32)b->animConfigPtr->attackFreq)) {
                 decision = 6;
@@ -2887,77 +2923,8 @@ void Behaviour::NDMS(Behaviour* b) {
         }
     }
     else if (distanceToPlayer > REJOIN_ACTIVE_ZONE_PLAYER_DIST_THRESHOLD) {
+        // PSX 0x800761F8: between attackingDist and fringeDist.
         b->ndmsRangeBand = 2;
-        b->field60 = 1;
-
-        if (b->comboScriptIndex != -1) {
-            b->ComplexAttack();
-            return;
-        }
-
-        if ((u32)(actionState - 46) < 9u && ThreeChanCombat::ResolveAggression(owner, (s32)b->animConfigPtr->aggression) < randomCircling) {
-            b->nextHandlerThisOffset = 0;
-            b->nextHandlerDispatch = -1;
-            b->nextHandler = NDMS;
-            b->currentPathNodeIndex = 0;
-            b->handlerThisOffset = 0;
-            b->handlerDispatch = -1;
-            b->handler = BackOutOfTheFight;
-            return;
-        }
-
-        const bool allowedToMove =
-            (b->aiParam != 0 && activeZone && activeZone->AllowedToMoveIn(owner) != 0);
-
-        if (allowedToMove) {
-            if (randomAggression < ThreeChanCombat::ResolveAttackFrequency(owner, (s32)b->animConfigPtr->attackFreq)) {
-                decision = 7;
-            }
-            else if (facingAway && randomAggression - 70 < ThreeChanCombat::ResolveAttackFrequency(owner, (s32)b->animConfigPtr->attackFreq)) {
-                decision = 7;
-            }
-            else if (ThreeChanCombat::ResolveAggression(owner, (s32)b->animConfigPtr->aggression) < randomCircling) {
-                b->nextHandlerThisOffset = 0;
-                b->nextHandlerDispatch = -1;
-                b->nextHandler = NDMS;
-                b->currentPathNodeIndex = 0;
-                b->handlerThisOffset = 0;
-                b->handlerDispatch = -1;
-                b->handler = BackOutOfTheFight;
-                return;
-            }
-            else {
-                decision = 5;
-            }
-        }
-        else if (b->aiParam != 0 && activeZone) {
-            owner->moveSpeed = (s32)(s16)b->animConfigPtr->strafingSpeed;
-            decision = 4;
-        }
-        else {
-            if (randomAggression < ThreeChanCombat::ResolveAttackFrequency(owner, (s32)b->animConfigPtr->attackFreq)) {
-                decision = 7;
-            }
-            else if (facingAway && randomAggression - 70 < ThreeChanCombat::ResolveAttackFrequency(owner, (s32)b->animConfigPtr->attackFreq)) {
-                decision = 7;
-            }
-            else if (ThreeChanCombat::ResolveAggression(owner, (s32)b->animConfigPtr->aggression) < randomCircling) {
-                b->nextHandlerThisOffset = 0;
-                b->nextHandlerDispatch = -1;
-                b->nextHandler = NDMS;
-                b->currentPathNodeIndex = 0;
-                b->handlerThisOffset = 0;
-                b->handlerDispatch = -1;
-                b->handler = BackOutOfTheFight;
-                return;
-            }
-            else {
-                decision = 5;
-            }
-        }
-    }
-    else {
-        b->ndmsRangeBand = 3;
         b->field60 = 1;
 
         if (b->comboScriptIndex != -1) {
@@ -2970,11 +2937,13 @@ void Behaviour::NDMS(Behaviour* b) {
             dy = -dy;
         }
 
-        if (dy <= NDMS_HEIGHT_DELTA_THRESHOLD
+        // PSX: player well above/below but horizontally within attackingDist.
+        if (dy > NDMS_HEIGHT_DELTA_THRESHOLD
             && owner->DistanceFromPointXZ(player->pos) <= REJOIN_ACTIVE_ZONE_PLAYER_DIST_THRESHOLD) {
             if (randomAggression < ThreeChanCombat::ResolveAttackFrequency(owner, (s32)b->animConfigPtr->attackFreq)
                 && ThreeChanGroupCombat::TryBeginAttack(owner)) {
-                if (owner->pos.y < player->pos.y) {
+                // PSX 0x80076288: slt player.y, owner.y
+                if (player->pos.y < owner->pos.y) {
                     owner->RequestAction(9);
                 }
                 else {
@@ -2983,7 +2952,7 @@ void Behaviour::NDMS(Behaviour* b) {
                 return;
             }
 
-            if (randomCircling < ThreeChanCombat::ResolveAggression(owner, (s32)b->animConfigPtr->aggression)) {
+            if (randomCircling - 20 < ThreeChanCombat::ResolveAttackFrequency(owner, (s32)b->animConfigPtr->attackFreq)) {
                 decision = 6;
             }
             else {
@@ -3021,6 +2990,52 @@ void Behaviour::NDMS(Behaviour* b) {
         }
         else {
             decision = 7;
+        }
+    }
+    else {
+        // PSX 0x800763C4: within attackingDist.
+        b->ndmsRangeBand = 3;
+        b->field60 = 1;
+
+        if (b->comboScriptIndex != -1) {
+            b->ComplexAttack();
+            return;
+        }
+
+        if ((u32)(actionState - 46) < 9u && ThreeChanCombat::ResolveAggression(owner, (s32)b->animConfigPtr->aggression) < randomCircling) {
+            b->nextHandlerThisOffset = 0;
+            b->nextHandlerDispatch = -1;
+            b->nextHandler = NDMS;
+            b->navDecisionCounter = 0;
+            b->handlerThisOffset = 0;
+            b->handlerDispatch = -1;
+            b->handler = BackOutOfTheFight;
+            return;
+        }
+
+        const bool zoneControlled = (b->aiParam != 0 && activeZone);
+        if (zoneControlled && activeZone->AllowedToMoveIn(owner) == 0) {
+            owner->moveSpeed = (s32)(s16)b->animConfigPtr->strafingSpeed;
+            decision = 4;
+        }
+        else if (randomAggression < ThreeChanCombat::ResolveAttackFrequency(owner, (s32)b->animConfigPtr->attackFreq)) {
+            decision = 7;
+        }
+        else if (facingAway && randomAggression - 70 < ThreeChanCombat::ResolveAttackFrequency(owner, (s32)b->animConfigPtr->attackFreq)) {
+            decision = 7;
+        }
+        else if (ThreeChanCombat::ResolveAggression(owner, (s32)b->animConfigPtr->aggression) < randomCircling) {
+            b->nextHandlerThisOffset = 0;
+            b->nextHandlerDispatch = -1;
+            b->nextHandler = NDMS;
+            b->navDecisionCounter = 0;
+            b->handlerThisOffset = 0;
+            b->handlerDispatch = -1;
+            b->handler = BackOutOfTheFight;
+            return;
+        }
+        else {
+            decision = 5;
         }
     }
 
@@ -3077,11 +3092,13 @@ void Behaviour::NDMS(Behaviour* b) {
             }
 
             if (floorDelta >= NDMS_FLOOR_SAFE_DELTA_THRESHOLD) {
-                s32 nextDecision = 6;
-                if ((s32)rmRangedRandom(1) == 0 && !owner->HasEnemyTauntDialog()) {
-                    nextDecision = 5;
+                // PSX 0x800766CC: 5 with a taunt line, else unchanged.
+                if ((s32)rmRangedRandom(1) != 0) {
+                    b->ndmsDecision = 6;
                 }
-                b->ndmsDecision = nextDecision;
+                else if (owner->HasEnemyTauntDialog()) {
+                    b->ndmsDecision = 5;
+                }
             }
         }
     }
@@ -3338,7 +3355,8 @@ s32 Behaviour::NavigateEnemies(s32 mode) {
         Humanoid** humans = FightingCollision::GetHumanoidArray();
         for (s32 i = 0; i < FIGHTING_COLLISION_MAX; i++) {
             Humanoid* other = humans[i];
-            if (!other || other == owner) {
+            // PSX 0x80076DA8: the player is in this array too and is skipped.
+            if (!other || other == Player::s_player || other == owner) {
                 continue;
             }
 

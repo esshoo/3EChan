@@ -1,11 +1,13 @@
 workspace "rechan"
     architecture "x86_64"
-    configurations { "Debug", "Release", "ReleaseASan", "Shipping", "Headless" }
+    configurations { "Debug", "Release", "ReleaseASan", "Shipping", "Headless", "HeadlessASan" }
     location "build"
     startproject "rechan"
 
     filter "system:windows"
         toolset "v145"
+        -- Parallel translation units race on the shared compiler PDB (C1041).
+        buildoptions { "/FS" }
     filter {}
 
 outputdir = "%{cfg.buildcfg}-%{cfg.system}-%{cfg.architecture}"
@@ -73,6 +75,7 @@ project "rechan"
         runtime "Release"
         optimize "on"
         symbols "on"
+        targetname "rechan-headless"
 
     filter { "system:linux", "configurations:Headless" }
         removelinks { "GL", "X11", "Xcursor", "Xi", "Xinerama", "Xrandr", "SDL2" }
@@ -80,10 +83,28 @@ project "rechan"
     filter { "system:windows", "configurations:Headless" }
         removelinks { "opengl32" }
 
+    -- HeadlessASan: null platform plus AddressSanitizer, for unattended stability runs.
+    filter "configurations:HeadlessASan"
+        defines { "NDEBUG", "RC_PLATFORM_NULL", "_DISABLE_STL_ANNOTATION" }
+        runtime "Release"
+        optimize "on"
+        symbols "on"
+        targetname "rechan-headless-asan"
+
+    filter { "system:windows", "configurations:HeadlessASan" }
+        removelinks { "opengl32" }
+        editandcontinue "off"
+        buildoptions { "/fsanitize=address" }
+
+    -- Every config shares targetdir "bin" so the game finds its assets, so each
+    -- needs its own targetname or they silently overwrite each other's exe.
+    -- Release and Shipping deliberately both stay "rechan": pack-win64.ps1
+    -- packages bin/rechan.exe by name.
     filter "configurations:Debug"
         runtime "Debug"
         symbols "on"
         defines { "DEBUG" }
+        targetname "rechan-debug"
 
     filter "configurations:Release*"
         defines { "NDEBUG" }

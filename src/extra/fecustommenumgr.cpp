@@ -24,6 +24,7 @@
 #include "pddi/pddishad.h"
 #include "p3d/context.h"
 #include "p3d/input.h"
+#include "ai/player.h"
 #if NEW_CHEATS
 #include "extra/cheats.h"
 #endif
@@ -267,6 +268,12 @@ static bool ResolveLocationRuntimeInfo(LocationRuntimeInfo* outInfo) {
 static void BeginNewGameReset() {
     if (g_scoreManager) {
         g_scoreManager->HandleGameBegin();
+    }
+
+    // A new game starts with three displayed lives (four in the internal
+    // livesLeft count, which includes the current life).
+    if (Player::s_player) {
+        Player::s_player->SetLivesLeft(Player::kMaxLives);
     }
 
     if (g_game) {
@@ -3841,18 +3848,20 @@ void feCustomMenuMgr::LoadSplashTextures() {
 void feCustomMenuMgr::LoadSliderTextures() {
     if (!m_sliderOTex) {
         m_sliderOTex = tTexture::LoadFromImagePath(kSliderOTexturePath);
-        m_sliderOTex->GetTexture()->SetFilterMode(PDDI_FILTER_BILINEAR);
-
-        if (!m_sliderOTex) {
+        if (m_sliderOTex && m_sliderOTex->GetTexture()) {
+            m_sliderOTex->GetTexture()->SetFilterMode(PDDI_FILTER_BILINEAR);
+        }
+        else {
             LOG("[CustomMenu] Failed to load slider empty texture (%s)", kSliderOTexturePath);
         }
     }
 
     if (!m_sliderFTex) {
         m_sliderFTex = tTexture::LoadFromImagePath(kSliderFTexturePath);
-        m_sliderFTex->GetTexture()->SetFilterMode(PDDI_FILTER_BILINEAR);
-
-        if (!m_sliderFTex) {
+        if (m_sliderFTex && m_sliderFTex->GetTexture()) {
+            m_sliderFTex->GetTexture()->SetFilterMode(PDDI_FILTER_BILINEAR);
+        }
+        else {
             LOG("[CustomMenu] Failed to load slider filled texture (%s)", kSliderFTexturePath);
         }
     }

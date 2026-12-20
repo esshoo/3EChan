@@ -346,6 +346,13 @@ void Player::Think() {
 
     ProcessControl();
 
+    // Match PSX Think__6Player: update runSpeed from movement before
+    // ProcessAction, since wall-context kicks use it to reject idle kicks.
+    s64 dt = (s64)moveSpeed * (s64)deltaTime;
+    s32 scaledRange = (s32)((u64)dt >> 16);
+    runSpeed = scaledRange;
+    deltaTime = FIX16_ONE;
+
     ProcessAction();
     Move();
 
@@ -1310,7 +1317,40 @@ void Player::OnCheckpoint() {
         checkpoint.field24 = g_blockManager->GetBlockNumber(pos);
     }
     checkpoint.field28 = 0;
+    if (World* world = g_game ? g_game->GetWorld() : nullptr) {
+        checkpoint.levelIndex = static_cast<s32>(world->GetCurrentLevelIndex());
+        checkpoint.petalIndex = static_cast<s32>(world->GetCurrentPetalIndex());
+    }
     checkpoint.SetValidState(1);
+    CaptureDoorGateCheckpointProgress();
+}
+
+void Player::CaptureDoorGateCheckpointProgress() {
+    checkpointDoorGateEncounters = completedDoorGateEncounters;
+}
+
+bool Player::HasCompletedDoorGateEncounter(s32 levelID, u32 petalIndex, u32 killCRC) const {
+    for (const DoorGateEncounterKey& key : completedDoorGateEncounters) {
+        if (key.levelID == levelID && key.petalIndex == petalIndex && key.killCRC == killCRC) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Player::MarkDoorGateEncounterCompleted(s32 levelID, u32 petalIndex, u32 killCRC) {
+    if (killCRC == 0 || HasCompletedDoorGateEncounter(levelID, petalIndex, killCRC)) {
+        return;
+    }
+
+    completedDoorGateEncounters.push_back({ levelID, petalIndex, killCRC });
+}
+
+void Player::RestoreDoorGateCheckpointProgress(bool useCheckpoint) {
+    completedDoorGateEncounters.clear();
+    if (useCheckpoint) {
+        completedDoorGateEncounters = checkpointDoorGateEncounters;
+    }
 }
 
 void Player::SetLivesLeft(s32 lives) {
@@ -1507,15 +1547,10 @@ bool Player::PlayerSingleEncounterCheak() {
     for (s32 i = 0; i < FIGHTING_COLLISION_MAX; ++i) {
         Humanoid* h = hArray[i];
         if (h != (Humanoid*)this) {
-            if (h) {
-                if (h->actionState == (s32)AS_STAND_ANIM) {
+            if (h && h->actionState != (s32)AS_STAND_ANIM) {
+                s32 dist = DistanceFromPointXZ(h->pos);
+                if (dist < encounterRange) {
                     ++nearbyCount;
-                }
-                else {
-                    s32 dist = DistanceFromPointXZ(h->pos);
-                    if (dist < encounterRange) {
-                        ++nearbyCount;
-                    }
                 }
             }
         }
@@ -1526,9 +1561,9 @@ bool Player::PlayerSingleEncounterCheak() {
     return true;
 }
 
-// PSX: LoadPlayerTauntResponse__6PlayerP8Humanoid (PLAYER.CPP:4712, 0x80034290)
+// PSX: LoadPlayerTauntResponse__6PlayerP8Humanoid (PLAYER.CPP:4712, 0x80034210)
 void Player::LoadPlayerTauntResponse(Humanoid* target) {
-    MARKFUNCTION(0x80034290);
+    MARKFUNCTION(0x80034210);
 
     s32 dialogID;
     switch (target->thingType) {
@@ -1555,9 +1590,9 @@ void Player::LoadPlayerTauntResponse(Humanoid* target) {
     LoadDialog((u32)dialogID, 0x33);
 }
 
-// PSX: PlayPlayerTauntResponse__6Player (PLAYER.CPP:4786, 0x80034300)
+// PSX: PlayPlayerTauntResponse__6Player (PLAYER.CPP:4786, 0x80034290)
 void Player::PlayPlayerTauntResponse() {
-    MARKFUNCTION(0x80034300);
+    MARKFUNCTION(0x80034290);
 
     if (!soundHandle) {
         return;
@@ -2572,15 +2607,6 @@ void Player::_DoStand() {
     SetActionState(AS_STAND, 0);
     velocity = {};
 }
-
-
-void Player::_DoRun() {
-    Humanoid::_DoRun();
-    if (model) {
-        RemovePlayerMirrorFlag(static_cast<Model*>(model));
-    }
-}
-
 // PSX: _HorizontalPoleSwing__6Player (PLAYER.CPP:3802, 0x80032F8C)
 // Pendulum swing physics on horizontal pole. Builds rotation matrix from
 // orientation, applies angular velocity driven by gravity torque,

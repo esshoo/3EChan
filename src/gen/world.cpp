@@ -112,7 +112,11 @@ static void PsxToRGBA(u16 c, u8& r, u8& g, u8& b, u8& a) {
     r = static_cast<u8>((r5 << 3) | (r5 >> 2));
     g = static_cast<u8>((g5 << 3) | (g5 >> 2));
     b = static_cast<u8>((b5 << 3) | (b5 >> 2));
-    a = (c == 0) ? 0 : 255;
+    // 0x7C1F is the magenta colour key the GL/GLES fragment shaders discard.
+    // This decoder feeds PsxVRAM::DecodePage (real textures, backgrounds), the
+    // same world geometry the shaders key, so the two must agree. Deliberately
+    // NOT applied to PsxAbgr1555ToRgba8888, which serves fonts/TIM/xclib.
+    a = (c == 0 || (c & 0x7FFFu) == 0x7C1Fu) ? 0 : 255;
 }
 
 void PsxVRAM::DecodePage(u16 tpage, u16 cba, u8* out) const {
@@ -1864,7 +1868,8 @@ static pddiPrimBuffer* ParseDynGeoPrims(
     std::vector<u32>* outPrimMaterialUID,
     std::vector<u8>* outPrimCmd,
     std::vector<u16>* outPrimUVWords,
-    std::vector<u32>* outPrimPacketOffset) {
+    std::vector<u32>* outPrimPacketOffset,
+    std::vector<GeoBlendRange>* outBlendRanges) {
     if (outUsesSemiTrans) {
         *outUsesSemiTrans = false;
     }
@@ -2012,6 +2017,7 @@ static pddiPrimBuffer* ParseDynGeoPrims(
             }
         }
 
+        const u32 firstIndex = static_cast<u32>(idxBuf.size());
         u16 base = static_cast<u16>(vertBuf.size());
         switch (primCmd) {
             case 0x30:
@@ -2075,6 +2081,20 @@ static pddiPrimBuffer* ParseDynGeoPrims(
 
             default:
                 break;
+        }
+
+        const u32 indexCount = static_cast<u32>(idxBuf.size()) - firstIndex;
+        if (outBlendRanges && indexCount != 0) {
+            const bool semiTrans = (material.primCmd & 2u) != 0;
+            const u8 mode = semiTrans ? static_cast<u8>((material.tpage >> 5) & 3u) : 0;
+            if (!outBlendRanges->empty()
+                && outBlendRanges->back().semiTrans == semiTrans
+                && outBlendRanges->back().semiTransMode == mode) {
+                outBlendRanges->back().indexCount += indexCount;
+            }
+            else {
+                outBlendRanges->push_back({ firstIndex, indexCount, semiTrans, mode });
+            }
         }
     }
 
@@ -2334,6 +2354,7 @@ static void LoadGeoPair(
                         std::vector<u8> dynamicPrimCmd;
                         std::vector<u16> dynamicPrimUVWords;
                         std::vector<u32> dynamicPrimPacketOffset;
+                        std::vector<GeoBlendRange> blendRanges;
                         pddiPrimBuffer* buffer = ParseDynGeoPrims(
                             permData + permCursor,
                             chunkPermSize,
@@ -2348,12 +2369,14 @@ static void LoadGeoPair(
                             &dynamicPrimMaterialUID,
                             &dynamicPrimCmd,
                             &dynamicPrimUVWords,
-                            &dynamicPrimPacketOffset);
+                            &dynamicPrimPacketOffset,
+                            &blendRanges);
                         if (buffer) {
                             OriginalGeo* original = new OriginalGeo();
                             original->nameCRC = modelHash ? modelHash : p3dHash(names[0].c_str());
                             original->SetStoreID(static_cast<s8>(storeId));
                             original->meshBuffer = buffer;
+                            original->blendRanges = std::move(blendRanges);
                             original->primGeom = CloneRawPrimGeom(permData + permCursor, chunkPermSize);
                             if (!original->primGeom) {
                                 original->primGeom = CloneDynGeoVertexPrimGeom(permData + permCursor, chunkPermSize);
@@ -2617,8 +2640,7 @@ static void LoadGeoPair(
 
                             if (ReadChunkPStringHash(subBody, subBodyLen, subBodyCursor, &jointNameHash)
                                 && ReadChunkPStringHash(subBody, subBodyLen, subBodyCursor, &modelNameHash)
-                                && modelNameHash != 0
-                                && modelNameHash != nameHash) {
+                                && modelNameHash != 0) {
                                 ETreePartEntry entry = {};
                                 entry.jointHash = jointNameHash;
                                 entry.modelHash = modelNameHash;
@@ -2641,7 +2663,13 @@ static void LoadGeoPair(
                                     subBodyCursor += 4;
                                 }
 
-                                geoPartEntries.push_back(entry);
+                                // A drawable joint may reference a Geo with the same
+                                // name as its ETree (for example SHARD). Geo and ETree
+                                // are kept in separate lists, so this is not recursion.
+                                // Continue to omit same-name non-drawable placeholders.
+                                if (modelNameHash != nameHash || (entry.jointFlags & 0x00040000u) != 0) {
+                                    geoPartEntries.push_back(entry);
+                                }
                             }
                         }
 
@@ -3941,9 +3969,77 @@ bool World::Load(const std::string& lcfPath) {
     return blockMgr.GetNumBlocks() > 0;
 }
 
+static u32 s_vramUploadTraceBudget = 64;
+
 void World::UploadToVRAM(s16 x, s16 y, s16 w, s16 h, const u8* raw) {
-    LOG("[VRAM] ext upload: x=%d y=%d w=%d h=%d", x, y, w, h);
+    if (s_vramUploadTraceBudget > 0) {
+        LOG("[VRAM] ext upload: x=%d y=%d w=%d h=%d", x, y, w, h);
+        s_vramUploadTraceBudget--;
+    }
     vram.Upload(x, y, w, h, raw);
+
+    // PSX LoadImage takes effect immediately, so a CLUT written mid-frame is
+    // live for the primitives drawn after it. PaletteData::TransferVram runs
+    // from WEffect::Display, i.e. after World::Render already flushed, so
+    // deferring this to the next frame would leave every palette-cycled
+    // surface a frame behind. The rect is small (a CLUT is 256x1), so push it
+    // now rather than coalescing.
+    if (vramHandle) {
+        MarkVRAMDirtyRect(x, y, w, h);
+        FlushDirtyVRAM();
+        return;
+    }
+
+    // No GPU texture yet; the pending rect is folded into the initial upload.
+    MarkVRAMDirtyRect(x, y, w, h);
+}
+
+void World::MarkVRAMDirtyRect(s32 x, s32 y, s32 w, s32 h) {
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+
+    s32 minX = x < 0 ? 0 : x;
+    s32 minY = y < 0 ? 0 : y;
+    s32 maxX = x + w > 1024 ? 1024 : x + w;
+    s32 maxY = y + h > 512 ? 512 : y + h;
+    if (minX >= maxX || minY >= maxY) {
+        return;
+    }
+
+    if (vramDirtyMinX >= vramDirtyMaxX) {
+        vramDirtyMinX = minX;
+        vramDirtyMinY = minY;
+        vramDirtyMaxX = maxX;
+        vramDirtyMaxY = maxY;
+        return;
+    }
+
+    if (minX < vramDirtyMinX) vramDirtyMinX = minX;
+    if (minY < vramDirtyMinY) vramDirtyMinY = minY;
+    if (maxX > vramDirtyMaxX) vramDirtyMaxX = maxX;
+    if (maxY > vramDirtyMaxY) vramDirtyMaxY = maxY;
+}
+
+void World::FlushDirtyVRAM() {
+    if (vramDirtyMinX >= vramDirtyMaxX) {
+        return;
+    }
+
+    if (!vramHandle) {
+        RefreshVRAMTexture();
+        return;
+    }
+
+    const s32 rectW = vramDirtyMaxX - vramDirtyMinX;
+    const s32 rectH = vramDirtyMaxY - vramDirtyMinY;
+    p3d::context->UpdateVRAMTextureRect(vramHandle,
+                                        vramDirtyMinX, vramDirtyMinY, rectW, rectH,
+                                        1024,
+                                        vram.data + (size_t)vramDirtyMinY * 1024 + vramDirtyMinX);
+
+    vramDirtyMinX = vramDirtyMaxX = 0;
+    vramDirtyMinY = vramDirtyMaxY = 0;
 }
 
 void World::RefreshVRAMTexture() {
@@ -3953,6 +4049,9 @@ void World::RefreshVRAMTexture() {
     // destroy+recreate cycle every frame indefinitely doesn't bother
     // desktop's driver/VRAM budget but exhausts the GPU allocator on the
     // Switch (both real hardware and emulation) after enough calls.
+    // A full-surface refresh subsumes any pending dirty rect.
+    vramDirtyMinX = vramDirtyMaxX = 0;
+    vramDirtyMinY = vramDirtyMaxY = 0;
     if (vramHandle) {
         p3d::context->UpdateVRAMTexture(vramHandle, 1024, 512, vram.data);
         return;
@@ -3961,6 +4060,7 @@ void World::RefreshVRAMTexture() {
 }
 
 void World::Render(const LVector* playerPos) {
+    FlushDirtyVRAM();
     p3d::context->SetVRAMHandle(vramHandle);
     const f64 t0 = Time::GetTimeInSeconds();
     DrawEverythingHandler(playerPos);
@@ -4608,14 +4708,9 @@ void World::UnloadPetal() {
     WEffect_UnPopulateWEffects(-1);
     WEffect_Unload();
     PWEffect_Unload();
-    ParticleSystem_UnloadLevel();
-    UnloadLevelScaleData();
-    UnloadPaletteData();
-    UnloadUVPrimData();
-    UnloadCBVPrimData();
-    PurgeSwitches();
 
     // Unload current blocks (collision sectors, geometry)
+    PurgeSwitches();
     if (g_blockManager) {
         g_blockManager->InternalClose();
     }
@@ -4624,6 +4719,15 @@ void World::UnloadPetal() {
     if (g_ai) {
         g_ai->UnPopulate(0);
     }
+
+    // GEffects live as long as the level, nuke them here and they never come back.
+    GEffect_ReleasePetalData();
+    ParticleSystem_UnloadLevel();
+
+    UnloadLevelScaleData();
+    UnloadPaletteData();
+    UnloadUVPrimData();
+    UnloadCBVPrimData();
 
     if (g_director) {
         g_director->PurgeAnims();

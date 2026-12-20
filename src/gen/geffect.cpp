@@ -315,6 +315,18 @@ void GEffect_Unload() {
     g_genericEffectPool.tail = nullptr;
 }
 
+void GEffect_ReleasePetalData() {
+    for (u32 i = 0; i < g_loadedComEffectCount; i++) {
+        if (g_loadedComEffects[i]) {
+            g_loadedComEffects[i]->ForgetLevelScaleData();
+        }
+    }
+
+    for (u32 i = 0; i < g_genericEffectCount; i++) {
+        g_genericEffects[i]->particleMgr->SetSystem(nullptr);
+    }
+}
+
 void GEffect_LoadChunk(const u8* body, u32 bodySize) {
     MARKFUNCTION(0x8008DB2C);
 
@@ -378,6 +390,21 @@ void GEffect_LoadChunk(const u8* body, u32 bodySize) {
 
     LOG("[GEffect] Loaded %u ComEffects and %u generic slots from chunk 0x8A10", g_loadedComEffectCount,
         g_genericEffectCount);
+}
+
+void GEffect_RequestStop(Effects* effect, const LVector* posRef) {
+    if (!effect || (effect->effectType != 3 && effect->effectType != 4)) {
+        return;
+    }
+    GEffect* gEffect = static_cast<GEffect*>(effect);
+    if (gEffect->posRef != posRef) {
+        return;
+    }
+    gEffect->holdAlive = 1;
+    if ((gEffect->createFlags & 1u) != 0u) {
+        gEffect->pos = *posRef;
+        gEffect->posRef = &gEffect->pos;
+    }
 }
 
 ComEffect* GEffect_FindEffect(u32 effectHash) {
