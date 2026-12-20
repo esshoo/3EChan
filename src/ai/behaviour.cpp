@@ -20,6 +20,7 @@
 #include "gen/psxmath_helpers.h"
 #include "pc/debugui.h"
 #include "extra/cheats.h"
+#include "extra/threechan_leveleditor.h"
 #include "extra/threechan_combat.h"
 #include "extra/threechan_camera.h"
 #include "extra/threechan_group_combat.h"
@@ -2265,7 +2266,8 @@ void Behaviour::PlayerUserControl(Behaviour* self) {
     Humanoid* owner = self->owner;
 
     if (!DebugUI::IsPlayerInputAllowed()
-        || ThreeChanCamera::IsFreeCameraActive()) {
+        || ThreeChanCamera::IsFreeCameraActive()
+        || ThreeChanLevelEditor::IsEditorCameraActive()) {
         owner->RequestAction(GA_GUARD_RELEASE);
         return;
     }

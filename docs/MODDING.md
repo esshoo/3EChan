@@ -70,25 +70,36 @@ edited through the typed parameter JSON when available.
 ## 3EChan Level Editor
 
 Press **Ctrl+M** for the DebugUI, open **Windows > 3EChan > Level Editor**,
-load a level and press **Open visual editor**. Gameplay freezes and the view
-becomes an editor camera:
+load a level and press **Open visual editor**. The level keeps running; the
+view switches to an editor camera and the player gets no input until you press
+**Tab** (play as Jackie) — Tab again returns to the editor camera.
 
 | Input | Action |
 |---|---|
-| Right mouse + move | look around |
-| W A S D / Q E, Shift | fly, faster |
-| Mouse wheel | camera speed |
-| Left click | select an object (colored icon) |
+| Hold right mouse + move | look around |
+| Hold right mouse + W A S D / Q E | fly (Shift faster, wheel = speed) |
+| Mouse wheel / middle mouse drag | move forward / pan |
+| Left click on a model | select it (a box shows the selected model) |
 | Drag the red / green / blue arrows | move along X / Y / Z |
 | Drag the yellow square | move on the ground plane |
+| Arrows, Page Up / Down | nudge the selection (grid step) |
+| R / Shift+R | rotate 90 degrees |
 | Delete, Ctrl+D, Ctrl+Z | delete, duplicate, undo |
-| F | focus the selected object |
+| F, Esc | focus, deselect |
+| Tab | editor camera / play as Jackie |
 | Ctrl+S, F5 | save, apply (save + reload the level) |
+| F1 | shortcut list |
 
-Windows: **Objects** (every object of the level grouped by category, with
-search), **Properties** (position, rotation, type, attributes, zone bounds,
-revert), **Add object** (adds a copy of any enemy, generator, pickup, door or
-interactive object of the level in front of the camera).
+Windows: **Objects** (outliner with search), **Properties**, and the **Add
+bar**: *Game characters* lists every character variant found in all level
+files (RTARGET/LEV*.LCF), *This level's objects* lists the copyable objects of
+the current level. New characters are attached to the active zone around them.
+The character manager has 8 slots (PSX: 4) so characters the level did not
+load can be added; characters from other levels may show wrong textures.
+
+**Create sample level** (Level Editor tab) keeps the current map and adds a
+ring of different characters from the whole game plus extra items around
+Jackie's start point, saved as the mod `3EChanArena`.
 
 Changes are written to `~mods/<mod name>/levels/levXX/parameters_petalNN.json`
 with the fingerprint of the original level: changed objects in the exporter
@@ -97,4 +108,4 @@ type so other objects keep their ordinals), and new objects as
 `"added": true` with full data and `attributeOrder`. **Apply** saves and
 reloads the level so the game rebuilds its objects. The game files are never
 modified; saving with no changes removes the file for that level part.
-Geometry blocks and zone paths can be moved and edited but not deleted or added.
+New map geometry and collision cannot be edited yet.

@@ -559,7 +559,7 @@ Thing* AI::AddThingNoTagList(const char* name, u16 type,
 
             bool shouldLoadCharacter = false;
             if (!g_characterManager->IsCharacterLoaded(type)) {
-                shouldLoadCharacter = g_characterManager->GetNumberCharactersLoaded() < 4;
+                shouldLoadCharacter = g_characterManager->GetNumberCharactersLoaded() < CHAR_MAX_SLOTS;
             }
 
             if (shouldLoadCharacter) {

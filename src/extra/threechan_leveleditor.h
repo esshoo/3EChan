@@ -107,16 +107,55 @@ struct EditorCamera {
 void SetEditorOpen(bool open);
 bool IsEditorOpen();
 
-// True while the editor owns the game: open, DebugUI visible, level in Play.
-// The game loop then freezes gameplay and only renders.
+// True while the editor is open over a level in Play (gameplay keeps running).
 bool IsEditorModeActive();
+
+// Editor camera vs. play camera. While the editor camera is active the player
+// does not receive game input and the view is the editor fly camera.
+void SetPlayMode(bool play);
+bool IsPlayMode();
+bool IsEditorCameraActive();
 
 EditorCamera& GetEditorCamera();
 void GetCameraForward(f32& fx, f32& fy, f32& fz);
 void FocusCameraOn(const LVector& point);
 LVector GetPlacementPoint(); // point in front of the camera for new objects
 
-// Called by the game loop each frame while the editor is active.
+// Called by the game loop each frame, after gameplay and before rendering.
 void UpdateEditorFrame();
+
+// World box around what the player sees for an object: the live model when the
+// object has one (moving with gameplay), else a small box or the zone bounds.
+// Returns true when the box comes from a live model.
+bool GetObjectBounds(const WDBParameterObject& object, LVector& outMin, LVector& outMax);
+
+// ---- whole-game templates --------------------------------------------------
+
+struct GlobalTemplate {
+    std::string character;   // character name (LENNY, CLOWN, ...)
+    std::string variant;     // DB subtype name (attribute 0x0C)
+    std::string label;       // character / variant
+    u16 thingType = 0;
+    u32 levelFile = 0;       // RTARGET/LEVxx.LCF it comes from
+    bool likelyBoss = false; // appears once in its level part
+    const char* kind = "point";
+    const DBRoot* root = nullptr;
+};
+
+// Every character (humanoid) object found in all level files, one per
+// character + variant. Loaded on first use.
+const std::vector<GlobalTemplate>& GetGlobalTemplates();
+
+// Adds a copy of a template (from any level) to the current level at pos.
+// Characters are attached to the active zone around pos so they wake up.
+bool AddFromTemplate(const GlobalTemplate& tmpl, const LVector& pos, WDBParameterObject& outCreated);
+
+// Adds a copy of an object of the current level at pos (same zone fix-up).
+bool AddCopyOf(const WDBParameterObject& object, const LVector& pos, WDBParameterObject& outCreated);
+
+// Builds a sample custom level on the current level part: a ring of different
+// characters from the whole game and extra pickups around Jackie's start
+// point, saved as the mod "3EChanArena" and applied.
+bool BuildSampleLevel(std::string& message);
 
 }

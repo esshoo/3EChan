@@ -1,6 +1,10 @@
 #include "extra/threechan_leveleditor.h"
 
+#include "ai/humanoid.h"
+#include "ai/obstacle.h"
 #include "ai/player.h"
+#include "gen/charmgr.h"
+#include "p3d/fileio.h"
 #include "ai/thing.h"
 #include "gen/ai.h"
 #include "gen/camera.h"
@@ -17,7 +21,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <filesystem>
+#include <map>
+#include <memory>
 #include <fstream>
 #include <unordered_map>
 #include <utility>
@@ -72,6 +79,7 @@ std::vector<UndoStep> g_undo;
 UndoStep g_remembered;
 bool g_rememberedValid = false;
 bool g_editorOpen = false;
+bool g_playMode = false;
 ThreeChanLevelEditor::EditorCamera g_camera;
 
 bool IsKind(const WDBParameterObject& object, const char* kind) {
@@ -228,6 +236,8 @@ std::string DeletedRecord(const WDBParameterObject& object) {
 } // namespace
 
 namespace ThreeChanLevelEditor {
+
+bool CloneRoot(const char* kind, const DBRoot* source, const LVector& newPos, WDBParameterObject& outCreated);
 
 // ---- capture ------------------------------------------------------------------
 
@@ -458,8 +468,13 @@ void DeleteObject(const WDBParameterObject& object) {
 }
 
 bool DuplicateObject(const WDBParameterObject& object, const LVector& newPos, WDBParameterObject& outCreated) {
-    if (!CanDuplicate(object) || !g_database) return false;
-    const DBRoot* source = object.root;
+    if (!CanDuplicate(object)) return false;
+    return CloneRoot(object.kind, object.root, newPos, outCreated);
+}
+
+bool CloneRoot(const char* kind, const DBRoot* source, const LVector& newPos, WDBParameterObject& outCreated) {
+    if (!g_database || !source || !kind) return false;
+    const WDBParameterObject object{ kind, const_cast<DBRoot*>(source), 0 };
 
     // Unique name: <source>_eN.
     std::string base = source->GetName() ? source->GetName() : "obj";
@@ -528,13 +543,13 @@ bool DuplicateObject(const WDBParameterObject& object, const LVector& newPos, WD
         }
     }
 
-    if (!g_database->AppendEditorObject(object.kind, copy)) {
+    if (!g_database->AppendEditorObject(kind, copy)) {
         delete copy;
         return false;
     }
 
     WDBParameterObject created;
-    if (!FindLiveObject(object.kind, name, 0, created)) return false;
+    if (!FindLiveObject(kind, name, 0, created)) return false;
     // Place without moving a runtime thing (the copy has none until Apply).
     const LVector oldPos = created.root->pos;
     created.root->pos = newPos;
@@ -749,7 +764,20 @@ bool ReloadCurrentPetal() {
 
 void SetEditorOpen(bool open) {
     g_editorOpen = open;
+    g_playMode = false;
     if (!open) g_camera.valid = false;
+}
+
+void SetPlayMode(bool play) {
+    g_playMode = play;
+}
+
+bool IsPlayMode() {
+    return g_playMode;
+}
+
+bool IsEditorCameraActive() {
+    return !g_playMode && IsEditorModeActive();
 }
 
 bool IsEditorOpen() {
@@ -790,6 +818,7 @@ LVector GetPlacementPoint() {
 }
 
 void UpdateEditorFrame() {
+    if (!IsEditorCameraActive()) return;
     Camera* camera = g_display ? g_display->GetCamera() : nullptr;
     if (!camera) return;
 
@@ -818,6 +847,272 @@ void UpdateEditorFrame() {
                              static_cast<s32>(g_camera.z + fz * 1024.0f) };
     camera->ThreeChanApplyExternalPose(eye, target, camera->GetCurFOV(), true);
     camera->Update();
+}
+
+
+// ---- bounds ----------------------------------------------------------------
+
+bool GetObjectBounds(const WDBParameterObject& object, LVector& outMin, LVector& outMax) {
+    const f32 up = g_camera.upSign;
+    if (Thing* thing = FindLiveThing(object)) {
+        const LVector& p = thing->pos;
+        const u16 type = thing->thingType;
+        if (type <= 28u) {
+            // Humanoid: upright box from the feet.
+            const s32 r = (thing->collisionRadius != INVALID_HANDLE && thing->collisionRadius > 0)
+                ? std::max<s32>(thing->collisionRadius, 90) : 120;
+            const s32 h = static_cast<s32>(up * 720.0f);
+            outMin = { p.x - r, std::min(p.y, p.y + h), p.z - r };
+            outMax = { p.x + r, std::max(p.y, p.y + h), p.z + r };
+            return true;
+        }
+        if (const Obstacle* obstacle = dynamic_cast<const Obstacle*>(thing)) {
+            const tagCollisionBox& b = obstacle->collBox;
+            if (b.minX <= b.maxX && b.minY <= b.maxY && b.minZ <= b.maxZ) {
+                outMin = { p.x + b.minX, p.y + b.minY, p.z + b.minZ };
+                outMax = { p.x + b.maxX, p.y + b.maxY, p.z + b.maxZ };
+                return true;
+            }
+        }
+        const s32 r = (thing->collisionRadius != INVALID_HANDLE && thing->collisionRadius > 0)
+            ? std::max<s32>(thing->collisionRadius, 60) : 80;
+        outMin = { p.x - r, p.y - r, p.z - r };
+        outMax = { p.x + r, p.y + r, p.z + r };
+        return true;
+    }
+    if (IsVolumeLike(object)) {
+        const DBVolume* volume = static_cast<const DBVolume*>(object.root);
+        outMin = { std::min(volume->bboxMin.x, volume->bboxMax.x), std::min(volume->bboxMin.y, volume->bboxMax.y),
+                   std::min(volume->bboxMin.z, volume->bboxMax.z) };
+        outMax = { std::max(volume->bboxMin.x, volume->bboxMax.x), std::max(volume->bboxMin.y, volume->bboxMax.y),
+                   std::max(volume->bboxMin.z, volume->bboxMax.z) };
+        return false;
+    }
+    const LVector& p = object.root->pos;
+    outMin = { p.x - 48, p.y - 48, p.z - 48 };
+    outMax = { p.x + 48, p.y + 48, p.z + 48 };
+    return false;
+}
+
+// ---- whole-game templates --------------------------------------------------
+
+namespace {
+
+struct StreamEntry {
+    char magic[4];
+    u32 size;
+    u32 offset;
+};
+
+std::vector<StreamEntry> ParseStream(const u8* data, u32 dataSize) {
+    std::vector<StreamEntry> result;
+    if (dataSize < 4) return result;
+    const u32 count = (u32)data[0] << 24 | (u32)data[1] << 16 | (u32)data[2] << 8 | data[3];
+    u32 pos = 4;
+    for (u32 i = 0; i < count && pos + 16 <= dataSize; ++i) {
+        StreamEntry e;
+        std::memcpy(e.magic, data + pos, 4);
+        e.size = (u32)data[pos + 4] << 24 | (u32)data[pos + 5] << 16 | (u32)data[pos + 6] << 8 | data[pos + 7];
+        e.offset = (u32)data[pos + 8] << 24 | (u32)data[pos + 9] << 16 | (u32)data[pos + 10] << 8 | data[pos + 11];
+        const u32 extra = (u32)data[pos + 12] << 24 | (u32)data[pos + 13] << 16 | (u32)data[pos + 14] << 8 | data[pos + 15];
+        pos += 16;
+        if (extra > 0) pos += (extra + 3) & ~3u;
+        if (static_cast<u64>(e.offset) + e.size <= dataSize) result.push_back(e);
+    }
+    return result;
+}
+
+std::vector<Database*> g_templateDatabases; // kept for the whole session
+std::vector<GlobalTemplate> g_templates;
+bool g_templatesLoaded = false;
+
+bool IsHumanoidRoot(const DBRoot* root) {
+    return root && root->type == 6 && root->subType >= 1 && root->subType <= 28;
+}
+
+std::string AttribString(const DBRoot* root, u32 id) {
+    const DBAttrib* attrib = root ? root->FindAttrib(id) : nullptr;
+    return (attrib && attrib->type == 0 && attrib->strValue) ? attrib->strValue : "";
+}
+
+// Name of the active zone (volume subtype 300) of the current level around pos.
+std::string ZoneAround(const LVector& pos) {
+    std::string best;
+    s64 bestDistance = INT64_MAX;
+    for (const WDBParameterObject& object : CollectLiveObjects()) {
+        if (!IsKind(object, "volume") || object.root->subType != 300) continue;
+        const DBVolume* v = static_cast<const DBVolume*>(object.root);
+        const s32 x0 = std::min(v->bboxMin.x, v->bboxMax.x), x1 = std::max(v->bboxMin.x, v->bboxMax.x);
+        const s32 y0 = std::min(v->bboxMin.y, v->bboxMax.y), y1 = std::max(v->bboxMin.y, v->bboxMax.y);
+        const s32 z0 = std::min(v->bboxMin.z, v->bboxMax.z), z1 = std::max(v->bboxMin.z, v->bboxMax.z);
+        if (pos.x >= x0 && pos.x <= x1 && pos.y >= y0 && pos.y <= y1 && pos.z >= z0 && pos.z <= z1) {
+            return object.root->GetName();
+        }
+        const s64 dx = (x0 + x1) / 2 - pos.x, dz = (z0 + z1) / 2 - pos.z;
+        const s64 d = dx * dx + dz * dz;
+        if (d < bestDistance) {
+            bestDistance = d;
+            best = object.root->GetName();
+        }
+    }
+    return best;
+}
+
+// A copied character keeps working in another place: attach it to the zone
+// around it and drop references to objects that may not exist here.
+void FixUpCharacter(const WDBParameterObject& created, bool foreign) {
+    DBRoot* root = created.root;
+    if (!IsHumanoidRoot(root)) return;
+    const std::string zone = ZoneAround(root->pos);
+    for (u32 i = 0; i < root->attribCount; ++i) {
+        DBAttrib& attrib = root->attribs[i];
+        if (attrib.type != 0) continue;
+        if (attrib.id == 0x0E && !zone.empty()) SetAttributeString(root, i, zone.c_str());
+        else if (attrib.id == 0x1C && foreign) SetAttributeString(root, i, "");
+    }
+}
+
+} // namespace
+
+const std::vector<GlobalTemplate>& GetGlobalTemplates() {
+    if (g_templatesLoaded) return g_templates;
+    g_templatesLoaded = true;
+
+    std::map<std::string, size_t> byKey;
+    for (u32 file = 0; file < 40; ++file) {
+        char path[64];
+        std::snprintf(path, sizeof(path), "RTARGET/LEV%02u.LCF", static_cast<unsigned>(file));
+        auto bytes = p3d::io::ReadFile(p3d::io::ResolvePath(path));
+        if (!bytes || bytes->empty()) continue;
+        const u8* data = bytes->data();
+        const u32 size = static_cast<u32>(bytes->size());
+
+        for (const StreamEntry& entry : ParseStream(data, size)) {
+            if (std::memcmp(entry.magic, ".WDB", 4) != 0) continue;
+            // Database's constructor makes itself the global database: keep the
+            // game's one.
+            Database* const gameDatabase = g_database;
+            std::unique_ptr<Database> database = std::make_unique<Database>();
+            g_database = gameDatabase;
+            database->Scan(data + entry.offset, entry.size);
+
+            std::map<u16, u32> typeCount;
+            const std::vector<WDBParameterObject> objects = CollectWDBParameterObjects(database.get());
+            for (const WDBParameterObject& object : objects) {
+                if (IsHumanoidRoot(object.root)) ++typeCount[object.root->subType];
+            }
+            bool used = false;
+            for (const WDBParameterObject& object : objects) {
+                if (!IsHumanoidRoot(object.root)) continue;
+                GlobalTemplate tmpl;
+                tmpl.thingType = object.root->subType;
+                tmpl.character = g_charNameTable[tmpl.thingType];
+                tmpl.variant = AttribString(object.root, 0x0C);
+                tmpl.label = tmpl.variant.empty() ? tmpl.character : tmpl.character + " / " + tmpl.variant;
+                tmpl.levelFile = file;
+                tmpl.likelyBoss = typeCount[tmpl.thingType] <= 1;
+                tmpl.kind = object.kind;
+                tmpl.root = object.root;
+                const std::string key = tmpl.label;
+                auto found = byKey.find(key);
+                if (found == byKey.end()) {
+                    byKey[key] = g_templates.size();
+                    g_templates.push_back(tmpl);
+                    used = true;
+                }
+                else if (g_templates[found->second].likelyBoss && !tmpl.likelyBoss) {
+                    g_templates[found->second] = tmpl; // prefer a regular-enemy copy
+                    used = true;
+                }
+            }
+            if (used) g_templateDatabases.push_back(database.release());
+            else {
+                Database* const keep = g_database;
+                database.reset();
+                g_database = keep;
+            }
+        }
+    }
+    std::sort(g_templates.begin(), g_templates.end(),
+              [](const GlobalTemplate& a, const GlobalTemplate& b) { return a.label < b.label; });
+    LOG("[3EChanLevelEditor] %zu character templates from all levels", g_templates.size());
+    return g_templates;
+}
+
+bool AddFromTemplate(const GlobalTemplate& tmpl, const LVector& pos, WDBParameterObject& outCreated) {
+    if (!tmpl.root || !CloneRoot(tmpl.kind, tmpl.root, pos, outCreated)) return false;
+    FixUpCharacter(outCreated, true);
+    return true;
+}
+
+bool AddCopyOf(const WDBParameterObject& object, const LVector& pos, WDBParameterObject& outCreated) {
+    if (!DuplicateObject(object, pos, outCreated)) return false;
+    FixUpCharacter(outCreated, false);
+    return true;
+}
+
+bool BuildSampleLevel(std::string& message) {
+    if (!HasCapture() || !CaptureMatchesWorld()) {
+        message = "Load a level first.";
+        return false;
+    }
+    // Centre: Jackie's start point in this level part, else where Jackie is.
+    LVector centre = Player::s_player ? Player::s_player->pos : LVector{};
+    bool haveCentre = Player::s_player != nullptr;
+    std::vector<WDBParameterObject> pickups;
+    for (const WDBParameterObject& object : CollectLiveObjects()) {
+        if (object.root->type == 6 && object.root->subType == AITypes::TT_PLAYER) {
+            centre = object.root->pos;
+            haveCentre = true;
+        }
+        if (GetCategory(object) == Category::Pickup && CanDuplicate(object) && pickups.size() < 4) {
+            pickups.push_back(object);
+        }
+    }
+    if (!haveCentre) {
+        message = "Jackie's start point was not found.";
+        return false;
+    }
+
+    // Different regular characters from the whole game.
+    std::vector<const GlobalTemplate*> picks;
+    std::map<u16, bool> usedTypes;
+    for (const GlobalTemplate& tmpl : GetGlobalTemplates()) {
+        if (tmpl.likelyBoss || tmpl.thingType == AITypes::TT_PLAYER || usedTypes[tmpl.thingType]) continue;
+        usedTypes[tmpl.thingType] = true;
+        picks.push_back(&tmpl);
+        if (picks.size() >= 8) break;
+    }
+    if (picks.empty()) {
+        message = "No characters were found in the level files.";
+        return false;
+    }
+
+    u32 added = 0;
+    for (size_t i = 0; i < picks.size(); ++i) {
+        const f32 angle = 6.2831853f * static_cast<f32>(i) / static_cast<f32>(picks.size());
+        const LVector pos = { centre.x + static_cast<s32>(std::sin(angle) * 900.0f), centre.y,
+                              centre.z + static_cast<s32>(std::cos(angle) * 900.0f) };
+        WDBParameterObject created;
+        if (AddFromTemplate(*picks[i], pos, created)) ++added;
+    }
+    for (size_t i = 0; i < pickups.size(); ++i) {
+        const f32 angle = 0.7f + 6.2831853f * static_cast<f32>(i) / static_cast<f32>(pickups.size());
+        const LVector pos = { centre.x + static_cast<s32>(std::sin(angle) * 400.0f), pickups[i].root->pos.y,
+                              centre.z + static_cast<s32>(std::cos(angle) * 400.0f) };
+        WDBParameterObject created;
+        if (AddCopyOf(pickups[i], pos, created)) ++added;
+    }
+
+    std::string path, error;
+    u32 count = 0;
+    if (!SaveMod("3EChanArena", path, count, error)) {
+        message = error;
+        return false;
+    }
+    ReloadCurrentPetal();
+    message = "Sample level created: " + std::to_string(added) + " new objects saved to " + path;
+    return true;
 }
 
 }

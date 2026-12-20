@@ -1523,15 +1523,6 @@ bool Game::gsPrePlayState(Game* game) {
 bool Game::gsPlayState(Game* game) {
     MARKFUNCTION(0x80029C6C); // gsPlayState
 
-    // 3EChan level editor: gameplay is frozen while the editor owns the view;
-    // only the editor camera and the draw handlers run.
-    if (ThreeChanLevelEditor::IsEditorModeActive()) {
-        SyncPausedAnimationTicks();
-        ThreeChanLevelEditor::UpdateEditorFrame();
-        ProcessHandlerList(game->handlerSet2.handlerList);
-        return true;
-    }
-
     if (game->autosavePhase != 0) {
         const f32 dt = g_time ? g_time->GetDeltaTime() : (1.0f / 30.0f);
         if (game->autosavePhase == 1) {
@@ -1587,6 +1578,8 @@ bool Game::gsPlayState(Game* game) {
         if (g_display && g_display->GetCamera()) {
             g_display->GetCamera()->UpdateHighFPS();
         }
+        // 3EChan level editor: the editor camera replaces the game view.
+        ThreeChanLevelEditor::UpdateEditorFrame();
 
         UpdateSpatialAudioListener();
         ProcessHandlerList(game->handlerSet2.handlerList);
@@ -1645,6 +1638,8 @@ bool Game::gsPlayState(Game* game) {
     if (g_display && g_display->GetCamera()) {
         g_display->GetCamera()->UpdateHighFPS();
     }
+    // 3EChan level editor: the editor camera replaces the game view.
+    ThreeChanLevelEditor::UpdateEditorFrame();
 
     UpdateSpatialAudioListener();
 

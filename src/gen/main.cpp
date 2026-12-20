@@ -13,6 +13,7 @@
 #include "pc/audio.h"
 #include "pc/crashreporter.h"
 #include "pc/debugui.h"
+#include "extra/threechan_leveleditor.h"
 #include "extra/threechan_camera.h"
 #include "pc/inputaction.h"
 #include "pc/rechan_icon_embedded.h"
@@ -390,7 +391,8 @@ int main(int argc, char** argv) {
         if (g_inputManager) {
             const ActionInput* actionInputForGame =
                 (DebugUI::ShouldBlockGameInput()
-                    || ThreeChanCamera::IsFreeCameraActive())
+                    || ThreeChanCamera::IsFreeCameraActive()
+                    || ThreeChanLevelEditor::IsEditorCameraActive())
                 ? nullptr
                 : g_actionInput;
             bool commitInputNow = true;
