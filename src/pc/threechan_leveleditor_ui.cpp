@@ -318,6 +318,20 @@ void DrawLabel(ImDrawList* draw, const ImVec2& at, const std::string& text) {
     draw->AddText(at, IM_COL32(255, 255, 255, 255), text.c_str());
 }
 
+// Gizmo axis end points; returns false when the object is off screen.
+bool GizmoAxes(const LVector& pos, ImVec2& center, ImVec2 ends[3], f32& worldLength) {
+    if (!Project(pos, center)) return false;
+    const LE::EditorCamera& cam = LE::GetEditorCamera();
+    const f32 dx = cam.x - pos.x, dy = cam.y - pos.y, dz = cam.z - pos.z;
+    worldLength = std::max(60.0f, std::sqrt(dx * dx + dy * dy + dz * dz) * 0.12f);
+    const LVector tips[3] = { Offset(pos, worldLength, 0.0f, 0.0f), Offset(pos, 0.0f, cam.upSign * worldLength, 0.0f),
+                              Offset(pos, 0.0f, 0.0f, worldLength) };
+    for (int i = 0; i < 3; ++i) {
+        if (!Project(tips[i], ends[i])) ends[i] = center;
+    }
+    return true;
+}
+
 void DrawViewport(const std::vector<WDBParameterObject>& objects) {
     ImDrawList* draw = ImGui::GetBackgroundDrawList(ImGui::GetMainViewport());
     ImGuiIO& io = ImGui::GetIO();
