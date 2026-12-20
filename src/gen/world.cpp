@@ -4,6 +4,7 @@
 #include "ai/obstacle.h"
 #include "ai/player.h"
 #include "gen/world.h"
+#include "extra/threechan_leveleditor.h"
 #include "gen/ai.h"
 #include "gen/camera.h"
 #include "gen/backg.h"
@@ -3913,6 +3914,7 @@ bool World::Load(const std::string& lcfPath) {
         if (entries[i].offset + entries[i].size > dataSize) continue;
         g_database->Scan(data + entries[i].offset, entries[i].size);
     }
+    ThreeChanLevelEditor::OnPetalScanned(g_database, GetCurLevelID(), petalIdx);
 #ifdef MOD_LOADER
     {
         char levelScope[16], parameterName[32];
@@ -4831,6 +4833,7 @@ void World::LoadPetal(u32 petalIndex) {
             if (entries[i].offset + entries[i].size > dataSize) continue;
             g_database->Scan(data + entries[i].offset, entries[i].size);
         }
+        ThreeChanLevelEditor::OnPetalScanned(g_database, GetCurLevelID(), pi);
 #ifdef MOD_LOADER
         {
             char levelScope[16], parameterName[32];

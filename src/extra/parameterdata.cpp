@@ -125,6 +125,28 @@ static std::string SnapshotDatabase(Database* database) {
     return out.str();
 }
 
+std::vector<WDBParameterObject> CollectWDBParameterObjects(Database* database) {
+    std::vector<WDBParameterObject> result;
+    if (!database) return result;
+    std::unordered_map<std::string, u32> ordinals;
+    for (const ParameterObjectRef& object : CollectObjects(database)) {
+        const std::string identity = std::string(object.kind) + "\n" + object.root->GetName();
+        result.push_back({ object.kind, object.root, ordinals[identity]++ });
+    }
+    return result;
+}
+
+std::string SerializeWDBParameterObject(const WDBParameterObject& object) {
+    if (!object.kind || !object.root) return {};
+    std::ostringstream out;
+    WriteObject(out, { object.kind, object.root }, object.ordinal);
+    return out.str();
+}
+
+u32 ComputeWDBParameterFingerprint(Database* database) {
+    return database ? p3dHash(SnapshotDatabase(database).c_str()) : 0u;
+}
+
 bool ExportWDBParameters(const u8* data, u32 size, const std::string& outputPath) {
     if (!data || size < 4) return false;
     Database* previousDatabase = g_database;

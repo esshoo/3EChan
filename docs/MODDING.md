@@ -66,3 +66,20 @@ file leaves the original database unchanged.
 Visual GLB geometry overrides do not replace the game's collision geometry.
 Collision-related paths, volumes, bounds, and other database objects should be
 edited through the typed parameter JSON when available.
+
+## 3EChan Level Editor
+
+Open the DebugUI, then **3EChan > Level Editor**:
+
+1. Start a game, pick a level part and press **Load for editing**.
+2. Find an object in the list (filter by kind or name, or sort by distance to
+   Jackie), select it and change its position, fields, type, attributes,
+   radius or bounds. **Move to Jackie** places the object where Jackie stands;
+   **Teleport Jackie here** goes to the object.
+3. Press **Save and reload level**. Only the changed objects are written to
+   `~mods/<mod name>/levels/levXX/parameters_petalNN.json`, with the
+   fingerprint of the original level, and the level reloads with the change.
+
+The editor never modifies the game files. Saving with no changes removes the
+file for that level part, so the level is original again. Phase 1 edits
+objects that already exist in the level; adding new objects is not supported yet.
