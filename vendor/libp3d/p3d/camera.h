@@ -35,6 +35,7 @@ public:
     // PC bridge: the game must call this before each frame to provide the
     // projection matrix. SetState() pushes it to the render context.
     void SetProjectionMatrix(const Mat4& proj) { projection = proj; hasProjection = true; }
+    const Mat4& GetProjectionMatrix() const { return projection; }
     bool HasProjectionMatrix() const { return hasProjection; }
 
     // PC bridge: push projection + view matrices to pddi context

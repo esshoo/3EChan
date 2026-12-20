@@ -9,7 +9,19 @@
 #include "gen/display.h"
 #include "gen/game.h"
 #include "gen/world.h"
+#include "extra/modloader.h"
 #include "imgui.h"
+#include "pc/apppaths.h"
+
+#include <filesystem>
+#ifdef _WIN32
+// Only ShellExecuteA is needed (open a folder in Explorer); avoid <windows.h>.
+extern "C" __declspec(dllimport) void* __stdcall ShellExecuteA(void* hwnd, const char* operation, const char* file,
+                                                               const char* parameters, const char* directory, int showCmd);
+#pragma comment(lib, "shell32.lib")
+#endif
+#include "p3d/camera.h"
+#include "p3d/context.h"
 
 #include <algorithm>
 #include <cctype>
@@ -65,6 +77,11 @@ bool g_windowOpen = false;
 bool g_pendingNewLevel = false;
 int g_pendingChoice = -1;
 bool g_restoreWholeMod = false;
+bool g_dirty = false;            // edits not saved yet
+bool g_exitRequested = false;
+char g_importPath[260] = "";
+char g_newModName[49] = "MyMod";
+std::string g_deleteModFolder;
 bool g_showZones = true;
 bool g_snap = true;
 int g_snapSize = 32;
@@ -96,6 +113,13 @@ void SetStatus(const std::string& message, bool isError) {
 
 void MarkChanged() {
     g_changedRefreshFrames = 0;
+    g_dirty = true;
+}
+
+// Leaving the editor: ask what to do with unsaved edits.
+void RequestExit() {
+    if (g_dirty) g_exitRequested = true;
+    else LE::SetEditorOpen(false);
 }
 
 int CategoryIndex(LE::Category category) {
@@ -185,16 +209,27 @@ Camera* GameCamera() {
     return g_display ? g_display->GetCamera() : nullptr;
 }
 
+// World point -> ImGui screen position, with the same projection and view
+// matrices the renderer uses for the 3D scene (so boxes sit on the models).
 bool Project(const LVector& point, ImVec2& out) {
     Camera* camera = GameCamera();
     if (!camera) return false;
-    f32 sx = 0.0f, sy = 0.0f;
-    if (!camera->WorldToScreen(point, &sx, &sy)) return false;
-    const ChanProjectionState port = g_display->GetChanProjectionState();
+    tMatrixCamera* p3dCamera = camera->GetP3DCamera();
+    if (!p3dCamera || !p3dCamera->HasProjectionMatrix()) return false;
+    const Mat4& v = p3dCamera->GetWorldToCameraMatrix();
+    Mat4 p = p3dCamera->GetProjectionMatrix();
+    if (p3d::context && p3d::context->GetWorldMirror()) p.m[0] = -p.m[0];
+    const Mat4 m = p * v;
+    const f32 x = static_cast<f32>(point.x), y = static_cast<f32>(point.y), z = static_cast<f32>(point.z);
+    const f32 cx = m.m[0] * x + m.m[4] * y + m.m[8] * z + m.m[12];
+    const f32 cy = m.m[1] * x + m.m[5] * y + m.m[9] * z + m.m[13];
+    const f32 cw = m.m[3] * x + m.m[7] * y + m.m[11] * z + m.m[15];
+    if (cw <= 1.0f) return false; // behind or too close to the camera
+    const f32 nx = cx / cw, ny = cy / cw;
+    if (nx < -4.0f || nx > 4.0f || ny < -4.0f || ny > 4.0f) return false;
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const f32 scaleX = port.width > 0 ? viewport->Size.x / static_cast<f32>(port.width) : 1.0f;
-    const f32 scaleY = port.height > 0 ? viewport->Size.y / static_cast<f32>(port.height) : 1.0f;
-    out = ImVec2(viewport->Pos.x + sx * scaleX, viewport->Pos.y + sy * scaleY);
+    out = ImVec2(viewport->Pos.x + (nx * 0.5f + 0.5f) * viewport->Size.x,
+                 viewport->Pos.y + (0.5f - ny * 0.5f) * viewport->Size.y);
     return true;
 }
 
@@ -617,6 +652,7 @@ void Save(bool apply) {
         SetStatus(error, true);
         return;
     }
+    g_dirty = false;
     if (count == 0) SetStatus(Text("No changes: this level is back to the original.", "3E_LE_NOCHANGE"), false);
     else SetStatus(Format("Saved %d object(s) to %s", "3E_LE_SAVED", static_cast<int>(count), path.c_str()), false);
     if (apply && !LE::ReloadCurrentPetal()) {
@@ -728,6 +764,7 @@ void DrawToolbar(const std::vector<WDBParameterObject>& objects) {
             std::string message;
             if (LE::RestoreOriginal(g_modName, g_restoreWholeMod, message)) {
                 g_hasSelection = false;
+                g_dirty = false;
                 SetStatus(Text("Restored to the original game.", "3E_LE_RESTORED"), false);
             }
             else SetStatus(message, true);
@@ -739,10 +776,13 @@ void DrawToolbar(const std::vector<WDBParameterObject>& objects) {
     }
     ImGui::SameLine();
     if (ImGui::Button(Label("Discard", "3E_LE_DISCARD", "3E_LE_Discard").c_str())) {
-        if (LE::ReloadCurrentPetal()) SetStatus(Text("Unsaved changes discarded.", "3E_LE_DISCARDED"), false);
+        if (LE::ReloadCurrentPetal()) {
+            g_dirty = false;
+            SetStatus(Text("Unsaved changes discarded.", "3E_LE_DISCARDED"), false);
+        }
     }
     ImGui::SameLine();
-    if (ImGui::Button(Label("Exit editor", "3E_LE_EXIT", "3E_LE_Exit").c_str())) LE::SetEditorOpen(false);
+    if (ImGui::Button(Label("Exit editor", "3E_LE_EXIT", "3E_LE_Exit").c_str())) RequestExit();
     ImGui::SameLine();
     if (ImGui::Button(Label("Shortcuts (F1)", "3E_LE_HELPBTN", "3E_LE_HelpBtn").c_str())) g_showHelp = !g_showHelp;
 
@@ -1130,6 +1170,7 @@ void RunPendingNewLevel() {
     std::string message;
     if (LE::BuildEmptyLevel(g_newLevelName, message)) {
         std::snprintf(g_modName, sizeof(g_modName), "%s", g_newLevelName);
+        g_dirty = false;
         g_hasSelection = false;
         SetStatus(Format("New level \"%s\" created (%s objects removed). Add characters and objects from the add bar, then Apply.",
                          "3E_LE_NEWDONE", g_newLevelName, message.c_str()), false);
@@ -1158,6 +1199,162 @@ void DrawNewLevel() {
     }
 }
 
+// ---------------------------------------------------------------- mods manager
+
+std::string ModsDir() {
+    return std::string(apppaths::kModsDir);
+}
+
+// Level parts a mod changes: levels/levXX/parameters_petalNN.json
+std::vector<std::pair<int, int>> ModLevelParts(const std::string& folder) {
+    std::vector<std::pair<int, int>> parts;
+    std::error_code ec;
+    const std::filesystem::path levels = std::filesystem::path(ModsDir()) / folder / "levels";
+    if (!std::filesystem::is_directory(levels, ec)) return parts;
+    for (const auto& dir : std::filesystem::directory_iterator(levels, ec)) {
+        int level = -1;
+        if (std::sscanf(dir.path().filename().string().c_str(), "lev%d", &level) != 1) continue;
+        for (const auto& file : std::filesystem::directory_iterator(dir.path(), ec)) {
+            int petal = -1;
+            if (std::sscanf(file.path().filename().string().c_str(), "parameters_petal%d.json", &petal) == 1) {
+                parts.emplace_back(level, petal);
+            }
+        }
+    }
+    std::sort(parts.begin(), parts.end());
+    return parts;
+}
+
+int ChoiceFor(int levelID, int petal) {
+    for (int i = 0; i < static_cast<int>(sizeof(kLevels) / sizeof(kLevels[0])); ++i) {
+        if (kLevels[i].levelID == levelID && kLevels[i].petalIndex == petal) return i;
+    }
+    return -1;
+}
+
+void ReloadMods() {
+#ifdef MOD_LOADER
+    ModLoader::Instance().Reload();
+#endif
+}
+
+void OpenFolder(const std::string& path) {
+#ifdef _WIN32
+    std::error_code ec;
+    const std::string full = std::filesystem::absolute(std::filesystem::path(path), ec).string();
+    ShellExecuteA(nullptr, "open", full.c_str(), nullptr, nullptr, 1 /* SW_SHOWNORMAL */);
+#else
+    (void)path;
+#endif
+}
+
+void DrawModsManager() {
+    ImGui::SeparatorText(Text("Mods", "3E_LE_MODS").c_str());
+    ImGui::TextWrapped("%s", Text("Every mod in the ~mods folder. Tick to enable, Edit to save your changes into it, "
+                                  "or load one of its levels.", "3E_LE_MODSHELP").c_str());
+#ifdef MOD_LOADER
+    const std::vector<ModInfo> mods = ModLoader::Instance().GetMods();
+    if (mods.empty()) ImGui::TextDisabled("%s", Text("No mods yet.", "3E_LE_NOMODS").c_str());
+    for (const ModInfo& mod : mods) {
+        ImGui::PushID(mod.folder.c_str());
+        bool enabled = mod.enabled;
+        if (ImGui::Checkbox("##on", &enabled)) {
+            ModLoader::Instance().SetModEnabled(mod.folder, enabled);
+            ReloadMods();
+        }
+        ImGui::SameLine();
+        const bool editing = mod.folder == g_modName;
+        if (editing) ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "%s  *", mod.folder.c_str());
+        else ImGui::TextUnformatted(mod.folder.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton(Label("Edit", "3E_LE_MODEDIT", "3E_LE_ModEdit").c_str())) {
+            std::snprintf(g_modName, sizeof(g_modName), "%s", mod.folder.c_str());
+            SetStatus(Format("Changes are now saved into the mod \"%s\".", "3E_LE_MODEDITING", mod.folder.c_str()), false);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton(Label("Folder", "3E_LE_MODFOLDER", "3E_LE_ModFolder").c_str())) OpenFolder(ModsDir() + "/" + mod.folder);
+        ImGui::SameLine();
+        if (ImGui::SmallButton(Label("Delete", "3E_LE_MODDELETE", "3E_LE_ModDelete").c_str())) {
+            g_deleteModFolder = mod.folder;
+            ImGui::OpenPopup("3E_LE_DeleteMod");
+        }
+        if (ImGui::BeginPopup("3E_LE_DeleteMod")) {
+            ImGui::TextUnformatted(Format("Delete the mod \"%s\" and all its files?", "3E_LE_MODDELETEQ", g_deleteModFolder.c_str()).c_str());
+            if (ImGui::Button(Label("Yes, delete", "3E_LE_MODDELETEYES", "3E_LE_ModDeleteYes").c_str())) {
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(ModsDir()) / g_deleteModFolder, ec);
+                ReloadMods();
+                SetStatus(ec ? ec.message() : Text("Mod deleted. Reload the level to see the original.", "3E_LE_MODDELETED"), ec.operator bool());
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(Label("Cancel", "3E_LE_CANCEL", "3E_LE_Cancel").c_str())) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        const std::vector<std::pair<int, int>> parts = ModLevelParts(mod.folder);
+        if (!parts.empty()) {
+            ImGui::Indent();
+            for (const auto& [level, petal] : parts) {
+                const int choice = ChoiceFor(level, petal);
+                ImGui::PushID(level * 100 + petal);
+                const std::string label = choice >= 0 ? std::string(kLevels[choice].label)
+                                                      : ("lev" + std::to_string(level) + " / " + std::to_string(petal + 1));
+                if (ImGui::SmallButton(label.c_str()) && choice >= 0) {
+                    g_levelChoice = choice;
+                    std::snprintf(g_modName, sizeof(g_modName), "%s", mod.folder.c_str());
+                    LE::SetEditorOpen(true);
+                    RequestLoad(choice);
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", Text("Load this level and edit it in this mod", "3E_LE_MODLOADTIP").c_str());
+                ImGui::SameLine();
+                ImGui::PopID();
+            }
+            ImGui::NewLine();
+            ImGui::Unindent();
+        }
+        ImGui::PopID();
+    }
+
+    ImGui::SetNextItemWidth(160.0f);
+    ImGui::InputText("##newmod", g_newModName, sizeof(g_newModName));
+    ImGui::SameLine();
+    if (ImGui::Button(Label("New mod", "3E_LE_MODNEW", "3E_LE_ModNew").c_str())) {
+        if (!LE::IsValidModName(g_newModName)) {
+            SetStatus(Text("Invalid level name (letters, numbers, - and _ only).", "3E_LE_BADNAME"), true);
+        }
+        else {
+            std::error_code ec;
+            std::filesystem::create_directories(std::filesystem::path(ModsDir()) / g_newModName, ec);
+            std::snprintf(g_modName, sizeof(g_modName), "%s", g_newModName);
+            ReloadMods();
+            SetStatus(Format("Changes are now saved into the mod \"%s\".", "3E_LE_MODEDITING", g_newModName), false);
+        }
+    }
+
+    ImGui::SetNextItemWidth(260.0f);
+    ImGui::InputTextWithHint("##import", Text("Folder of a mod to import", "3E_LE_IMPORTHINT").c_str(), g_importPath, sizeof(g_importPath));
+    ImGui::SameLine();
+    if (ImGui::Button(Label("Import", "3E_LE_IMPORT", "3E_LE_Import").c_str())) {
+        std::error_code ec;
+        std::filesystem::path source(std::filesystem::u8path(g_importPath));
+        while (!source.empty() && !source.has_filename()) source = source.parent_path();
+        if (!std::filesystem::is_directory(source, ec)) {
+            SetStatus(Text("That folder was not found. Paste the full path of the mod folder.", "3E_LE_IMPORTBAD"), true);
+        }
+        else {
+            const std::filesystem::path target = std::filesystem::path(ModsDir()) / source.filename();
+            std::filesystem::copy(source, target, std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ec);
+            ReloadMods();
+            if (ec) SetStatus(ec.message(), true);
+            else SetStatus(Format("Imported the mod \"%s\".", "3E_LE_IMPORTED", source.filename().string().c_str()), false);
+        }
+    }
+    if (ImGui::Button(Label("Open mods folder", "3E_LE_OPENMODS", "3E_LE_OpenMods").c_str())) OpenFolder(ModsDir());
+#else
+    ImGui::TextDisabled("Mod loader is not built in.");
+#endif
+}
+
 } // namespace
 
 namespace ThreeChanLevelEditorUI {
@@ -1181,7 +1378,8 @@ void DrawTab() {
     if (ImGui::Button(open ? Label("Close visual editor", "3E_LE_CLOSE", "3E_LE_OpenBtn").c_str()
                            : Label("Open visual editor", "3E_LE_OPEN", "3E_LE_OpenBtn").c_str(),
                       ImVec2(260.0f, 36.0f))) {
-        LE::SetEditorOpen(!open);
+        if (open) RequestExit();
+        else LE::SetEditorOpen(true);
     }
     if (!LE::HasCapture()) {
         ImGui::TextDisabled("%s", Text("Load a level to start editing.", "3E_LE_START").c_str());
@@ -1201,10 +1399,33 @@ void DrawTab() {
         ImGui::TextColored(g_statusIsError ? ImVec4(1.0f, 0.4f, 0.4f, 1.0f) : ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "%s",
                            g_status.c_str());
     }
+    DrawModsManager();
 }
 
 void DrawEditor() {
     RunPendingNewLevel();
+    if (g_exitRequested) {
+        ImGui::OpenPopup("3E_LE_ExitPopup");
+        g_exitRequested = false;
+    }
+    if (ImGui::BeginPopupModal("3E_LE_ExitPopup", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted(Text("You have edits that are not saved. Save them before leaving?", "3E_LE_EXITQ").c_str());
+        if (ImGui::Button(Label("Save and apply", "3E_LE_EXITSAVE", "3E_LE_ExitSave").c_str())) {
+            Save(true);
+            LE::SetEditorOpen(false);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(Label("Leave without saving", "3E_LE_EXITDISCARD", "3E_LE_ExitDiscard").c_str())) {
+            g_dirty = false;
+            LE::ReloadCurrentPetal();
+            LE::SetEditorOpen(false);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(Label("Cancel", "3E_LE_CANCEL", "3E_LE_Cancel").c_str())) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
     if (g_windowOpen) {
         ImGui::SetNextWindowSize(ImVec2(460.0f, 0.0f), ImGuiCond_FirstUseEver);
         if (ImGui::Begin(Label("Level Editor", "3E_LE_TAB", "3E_LE_MainWindow").c_str(), &g_windowOpen)) DrawTab();
@@ -1219,7 +1440,7 @@ void DrawEditor() {
         if (ImGui::Begin(Label("Level Editor", "3E_LE_TAB", "3E_LE_Toolbar").c_str())) {
             ImGui::TextWrapped("%s", Text("The editor starts when a level is being played. Load a level:", "3E_LE_WAIT").c_str());
             DrawLevelPicker();
-            if (ImGui::Button(Label("Exit editor", "3E_LE_EXIT", "3E_LE_Exit").c_str())) LE::SetEditorOpen(false);
+            if (ImGui::Button(Label("Exit editor", "3E_LE_EXIT", "3E_LE_Exit").c_str())) RequestExit();
             if (!g_status.empty()) ImGui::TextUnformatted(g_status.c_str());
         }
         ImGui::End();

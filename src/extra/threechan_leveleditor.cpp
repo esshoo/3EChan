@@ -4,6 +4,7 @@
 #include "ai/obstacle.h"
 #include "ai/player.h"
 #include "gen/charmgr.h"
+#include "gen/model.h"
 #include "p3d/fileio.h"
 #include "ai/thing.h"
 #include "gen/ai.h"
@@ -947,7 +948,12 @@ bool GetObjectCorners(const WDBParameterObject& object, LVector outCorners[8], L
         }
     };
     if (Thing* thing = FindLiveThing(object)) {
-        const LVector& p = thing->pos;
+        // Where the model is drawn (it can differ from the logic position).
+        LVector p = thing->pos;
+        if (thing->model) {
+            const Model* m = static_cast<const Model*>(thing->model);
+            if (m->posX != 0 || m->posY != 0 || m->posZ != 0) p = { m->posX, m->posY, m->posZ };
+        }
         outAnchor = p;
         if (thing->thingType <= 28u) {
             // Humanoid collision cylinder: radius, lower and upper Y offsets.
