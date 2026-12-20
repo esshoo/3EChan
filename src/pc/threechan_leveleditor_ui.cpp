@@ -60,6 +60,11 @@ bool g_showLabels = false;
 bool g_showIcons = false;
 bool g_showHelp = false;
 char g_addSearch[64] = "";
+char g_newLevelName[49] = "MyLevel1";
+bool g_windowOpen = false;
+bool g_pendingNewLevel = false;
+int g_pendingChoice = -1;
+bool g_restoreWholeMod = false;
 bool g_showZones = true;
 bool g_snap = true;
 int g_snapSize = 32;
@@ -282,52 +287,69 @@ void UpdateCameraInput() {
 
 // ---------------------------------------------------------------- viewport overlay
 
-void DrawBox(ImDrawList* draw, const LVector& lo, const LVector& hi, ImU32 color, f32 thickness) {
-    const LVector corners[8] = {
-        { lo.x, lo.y, lo.z }, { hi.x, lo.y, lo.z }, { hi.x, lo.y, hi.z }, { lo.x, lo.y, hi.z },
-        { lo.x, hi.y, lo.z }, { hi.x, hi.y, lo.z }, { hi.x, hi.y, hi.z }, { lo.x, hi.y, hi.z },
-    };
-    ImVec2 screen[8];
-    bool visible[8];
-    for (int i = 0; i < 8; ++i) visible[i] = Project(corners[i], screen[i]);
-    static const int edges[12][2] = { { 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 0 }, { 4, 5 }, { 5, 6 },
-                                      { 6, 7 }, { 7, 4 }, { 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 } };
-    for (const auto& edge : edges) {
-        if (visible[edge[0]] && visible[edge[1]]) draw->AddLine(screen[edge[0]], screen[edge[1]], color, thickness);
-    }
-}
-
-// Screen rectangle covered by a world box; false when part of it is behind the camera.
-bool ProjectBox(const LVector& lo, const LVector& hi, ImVec2& outMin, ImVec2& outMax) {
-    outMin = ImVec2(1e9f, 1e9f);
-    outMax = ImVec2(-1e9f, -1e9f);
-    for (int i = 0; i < 8; ++i) {
-        const LVector c = { (i & 1) ? hi.x : lo.x, (i & 2) ? hi.y : lo.y, (i & 4) ? hi.z : lo.z };
-        ImVec2 sp;
-        if (!Project(c, sp)) return false;
-        outMin.x = std::min(outMin.x, sp.x);
-        outMin.y = std::min(outMin.y, sp.y);
-        outMax.x = std::max(outMax.x, sp.x);
-        outMax.y = std::max(outMax.y, sp.y);
-    }
-    return true;
-}
-
 void DrawLabel(ImDrawList* draw, const ImVec2& at, const std::string& text) {
     draw->AddText(ImVec2(at.x + 1, at.y + 1), IM_COL32(0, 0, 0, 255), text.c_str());
     draw->AddText(at, IM_COL32(255, 255, 255, 255), text.c_str());
 }
 
-// Gizmo axis end points; returns false when the object is off screen.
-bool GizmoAxes(const LVector& pos, ImVec2& center, ImVec2 ends[3], f32& worldLength) {
-    if (!Project(pos, center)) return false;
-    const LE::EditorCamera& cam = LE::GetEditorCamera();
-    const f32 dx = cam.x - pos.x, dy = cam.y - pos.y, dz = cam.z - pos.z;
-    worldLength = std::max(60.0f, std::sqrt(dx * dx + dy * dy + dz * dz) * 0.12f);
-    const LVector tips[3] = { Offset(pos, worldLength, 0.0f, 0.0f), Offset(pos, 0.0f, cam.upSign * worldLength, 0.0f),
-                              Offset(pos, 0.0f, 0.0f, worldLength) };
+// Fixed-size gizmo: arrow directions on screen and pixels per world unit.
+struct GizmoAxis {
+    bool valid = false;
+    ImVec2 end;
+    ImVec2 perUnit; // screen pixels moved per world unit along this axis
+};
+
+bool BuildGizmo(const LVector& anchor, ImVec2& center, GizmoAxis axes[3]) {
+    if (!Project(anchor, center)) return false;
+    constexpr f32 probe = 32.0f;
+    constexpr f32 arrowPixels = 90.0f;
+    const f32 up = LE::GetEditorCamera().upSign;
+    const LVector tips[3] = { Offset(anchor, probe, 0.0f, 0.0f), Offset(anchor, 0.0f, up * probe, 0.0f), Offset(anchor, 0.0f, 0.0f, probe) };
     for (int i = 0; i < 3; ++i) {
-        if (!Project(tips[i], ends[i])) ends[i] = center;
+        axes[i] = GizmoAxis{};
+        ImVec2 tip;
+        if (!Project(tips[i], tip)) continue;
+        const ImVec2 d(tip.x - center.x, tip.y - center.y);
+        const f32 len = Length(d);
+        if (len < 0.5f || len > 4000.0f) continue;
+        axes[i].valid = true;
+        axes[i].perUnit = ImVec2(d.x / probe, d.y / probe);
+        axes[i].end = ImVec2(center.x + d.x / len * arrowPixels, center.y + d.y / len * arrowPixels);
+    }
+    return true;
+}
+
+void DrawCorners(ImDrawList* draw, const ImVec2 screen[8], const bool visible[8], ImU32 color, f32 thickness) {
+    for (int i = 0; i < 8; ++i) {
+        for (int bit = 1; bit <= 4; bit <<= 1) {
+            if (i & bit) continue;
+            const int j = i | bit;
+            if (visible[i] && visible[j]) draw->AddLine(screen[i], screen[j], color, thickness);
+        }
+    }
+}
+
+f32 Cross(const ImVec2& o, const ImVec2& a, const ImVec2& b) {
+    return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+}
+
+// Is p inside the outline (convex hull) of the 8 projected corners?
+bool InsideHull(const ImVec2 pts[8], const ImVec2& p) {
+    std::vector<ImVec2> v(pts, pts + 8);
+    std::sort(v.begin(), v.end(), [](const ImVec2& a, const ImVec2& b) { return a.x < b.x || (a.x == b.x && a.y < b.y); });
+    std::vector<ImVec2> hull(16);
+    int k = 0;
+    for (int i = 0; i < 8; ++i) {
+        while (k >= 2 && Cross(hull[k - 2], hull[k - 1], v[i]) <= 0) --k;
+        hull[k++] = v[i];
+    }
+    for (int i = 6, t = k + 1; i >= 0; --i) {
+        while (k >= t && Cross(hull[k - 2], hull[k - 1], v[i]) <= 0) --k;
+        hull[k++] = v[i];
+    }
+    if (k < 4) return false;
+    for (int i = 0; i < k - 1; ++i) {
+        if (Cross(hull[i], hull[i + 1], p) < 0) return false;
     }
     return true;
 }
@@ -336,23 +358,29 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
     ImDrawList* draw = ImGui::GetBackgroundDrawList(ImGui::GetMainViewport());
     ImGuiIO& io = ImGui::GetIO();
     const ImVec2 mouse = io.MousePos;
+    const LE::EditorCamera& cam = LE::GetEditorCamera();
 
     struct Shape {
         int index;
         bool model;
-        LVector lo, hi;
-        ImVec2 smin, smax;
-        bool onScreen;
+        bool zone;
+        LVector corners[8];
+        LVector anchor;
+        ImVec2 screen[8];
+        bool visible[8];
+        bool allVisible;
         ImVec2 icon;
         bool iconOnScreen;
+        f32 depth;
     };
     std::vector<Shape> shapes;
     shapes.reserve(objects.size());
 
-    // Hovered object: an icon under the mouse wins, else the smallest model box.
+    // Hovered object: an icon under the mouse wins, else the nearest model whose
+    // outline contains the mouse.
     int hovered = -1;
     f32 bestIcon = 10.0f;
-    f32 bestArea = 1e18f;
+    f32 bestDepth = 1e30f;
     bool hoveredByIcon = false;
 
     for (int i = 0; i < static_cast<int>(objects.size()); ++i) {
@@ -364,20 +392,25 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
 
         Shape shape{};
         shape.index = i;
-        shape.model = LE::GetObjectBounds(object, shape.lo, shape.hi);
-        shape.onScreen = ProjectBox(shape.lo, shape.hi, shape.smin, shape.smax);
-        shape.iconOnScreen = Project(object.root->pos, shape.icon);
+        shape.zone = std::strcmp(object.kind, "volume") == 0;
+        shape.model = LE::GetObjectCorners(object, shape.corners, shape.anchor);
+        shape.allVisible = true;
+        f32 cx = 0.0f, cy = 0.0f, cz = 0.0f;
+        for (int c = 0; c < 8; ++c) {
+            shape.visible[c] = Project(shape.corners[c], shape.screen[c]);
+            shape.allVisible = shape.allVisible && shape.visible[c];
+            cx += shape.corners[c].x * 0.125f;
+            cy += shape.corners[c].y * 0.125f;
+            cz += shape.corners[c].z * 0.125f;
+        }
+        shape.depth = (cx - cam.x) * (cx - cam.x) + (cy - cam.y) * (cy - cam.y) + (cz - cam.z) * (cz - cam.z);
+        shape.iconOnScreen = Project(shape.model ? shape.anchor : object.root->pos, shape.icon);
         shapes.push_back(shape);
 
-        const bool zone = std::strcmp(object.kind, "volume") == 0;
-        if (shape.model && shape.onScreen && !zone) {
-            if (mouse.x >= shape.smin.x && mouse.x <= shape.smax.x && mouse.y >= shape.smin.y && mouse.y <= shape.smax.y) {
-                const f32 area = (shape.smax.x - shape.smin.x) * (shape.smax.y - shape.smin.y);
-                if (!hoveredByIcon && area < bestArea) {
-                    bestArea = area;
-                    hovered = i;
-                }
-            }
+        if (shape.model && !shape.zone && shape.allVisible && !hoveredByIcon && shape.depth < bestDepth
+            && InsideHull(shape.screen, mouse)) {
+            bestDepth = shape.depth;
+            hovered = i;
         }
         const bool showIcon = !shape.model || g_showIcons;
         if (showIcon && shape.iconOnScreen) {
@@ -391,29 +424,32 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
     }
     if (io.WantCaptureMouse || g_drag != DragMode::None) hovered = -1;
 
+    const WDBParameterObject* selected = FindSelected(objects);
+    LVector selectedAnchor = selected ? selected->root->pos : LVector{};
+
     for (const Shape& shape : shapes) {
         const WDBParameterObject& object = objects[shape.index];
         const LE::Category category = LE::GetCategory(object);
-        const bool selected = IsSelected(object);
+        const bool isSelected = IsSelected(object);
         const bool isHovered = shape.index == hovered;
         const ImU32 color = CategoryColor(category);
-        const bool zone = std::strcmp(object.kind, "volume") == 0;
+        if (isSelected) selectedAnchor = shape.model ? shape.anchor : object.root->pos;
 
-        if (zone) {
-            if (g_showZones || selected || isHovered) {
-                const ImU32 zoneColor = selected ? IM_COL32(255, 255, 255, 230) : (isHovered ? color : (color & 0x50FFFFFFu));
-                DrawBox(draw, shape.lo, shape.hi, zoneColor, selected ? 2.0f : 1.0f);
+        if (shape.zone) {
+            if (g_showZones || isSelected || isHovered) {
+                const ImU32 zoneColor = isSelected ? IM_COL32(255, 255, 255, 230) : (isHovered ? color : (color & 0x50FFFFFFu));
+                DrawCorners(draw, shape.screen, shape.visible, zoneColor, isSelected ? 2.0f : 1.0f);
             }
         }
-        else if (shape.model && (selected || isHovered || LE::IsAdded(object) || LE::IsDeleted(object))) {
-            ImU32 boxColor = isHovered ? color : IM_COL32(255, 255, 255, 255);
-            if (!selected && !isHovered) boxColor = LE::IsDeleted(object) ? IM_COL32(255, 40, 40, 200) : IM_COL32(60, 255, 60, 200);
-            DrawBox(draw, shape.lo, shape.hi, boxColor, selected ? 2.5f : 1.5f);
+        else if (shape.model && (isSelected || isHovered || LE::IsAdded(object) || LE::IsDeleted(object))) {
+            ImU32 boxColor = isSelected ? IM_COL32(255, 255, 255, 255) : color;
+            if (!isSelected && !isHovered) boxColor = LE::IsDeleted(object) ? IM_COL32(255, 40, 40, 200) : IM_COL32(60, 255, 60, 200);
+            DrawCorners(draw, shape.screen, shape.visible, boxColor, isSelected ? 2.5f : 1.5f);
         }
 
-        const bool showIcon = !shape.model || g_showIcons || zone;
+        const bool showIcon = !shape.model || g_showIcons || shape.zone;
         if (showIcon && shape.iconOnScreen) {
-            const f32 radius = selected ? 8.0f : (isHovered ? 7.0f : 5.0f);
+            const f32 radius = isSelected ? 8.0f : (isHovered ? 7.0f : 5.0f);
             if (LE::IsDeleted(object)) {
                 draw->AddLine(ImVec2(shape.icon.x - 6, shape.icon.y - 6), ImVec2(shape.icon.x + 6, shape.icon.y + 6), IM_COL32(255, 40, 40, 255), 2.5f);
                 draw->AddLine(ImVec2(shape.icon.x - 6, shape.icon.y + 6), ImVec2(shape.icon.x + 6, shape.icon.y - 6), IM_COL32(255, 40, 40, 255), 2.5f);
@@ -424,52 +460,41 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
                 if (LE::IsAdded(object)) draw->AddCircle(shape.icon, radius + 4.0f, IM_COL32(60, 255, 60, 255), 0, 2.0f);
                 else if (LE::IsChanged(object)) draw->AddCircle(shape.icon, radius + 4.0f, IM_COL32(255, 210, 40, 255), 0, 1.5f);
             }
-            if (selected) draw->AddCircle(shape.icon, radius + 7.0f, IM_COL32(255, 255, 255, 255), 0, 2.0f);
-        }
-        else if (shape.model && shape.onScreen && LE::IsDeleted(object)) {
-            const ImVec2 c((shape.smin.x + shape.smax.x) * 0.5f, (shape.smin.y + shape.smax.y) * 0.5f);
-            draw->AddLine(ImVec2(c.x - 10, c.y - 10), ImVec2(c.x + 10, c.y + 10), IM_COL32(255, 40, 40, 255), 3.0f);
-            draw->AddLine(ImVec2(c.x - 10, c.y + 10), ImVec2(c.x + 10, c.y - 10), IM_COL32(255, 40, 40, 255), 3.0f);
         }
 
-        if (g_showLabels || selected || isHovered) {
+        if (g_showLabels || isSelected || isHovered) {
             const std::string label = std::string(object.root->GetName()) + "  (" + LE::DescribeObject(object) + ")";
-            ImVec2 at = shape.icon;
-            if (shape.model && shape.onScreen && !zone) at = ImVec2(shape.smin.x, shape.smin.y - 16.0f);
-            else at = ImVec2(at.x + 10.0f, at.y - 8.0f);
+            ImVec2 at(shape.icon.x + 10.0f, shape.icon.y - 8.0f);
+            if (shape.model && shape.allVisible && !shape.zone) {
+                f32 top = 1e9f, left = 1e9f;
+                for (int c = 0; c < 8; ++c) { top = std::min(top, shape.screen[c].y); left = std::min(left, shape.screen[c].x); }
+                at = ImVec2(left, top - 18.0f);
+            }
             DrawLabel(draw, at, label);
         }
     }
 
-    // Gizmo on the object's start position (where it is placed in the level).
-    const WDBParameterObject* selected = FindSelected(objects);
-    ImVec2 center, ends[3];
-    f32 worldLength = 0.0f;
-    const bool gizmo = selected && !LE::IsDeleted(*selected) && GizmoAxes(selected->root->pos, center, ends, worldLength);
+    // Gizmo on the selected model (fixed size on screen).
+    ImVec2 center;
+    GizmoAxis axes[3];
+    const bool gizmo = selected && !LE::IsDeleted(*selected) && !LE::IsPlayMode() && BuildGizmo(selectedAnchor, center, axes);
     static const ImU32 axisColors[3] = { IM_COL32(255, 60, 60, 255), IM_COL32(60, 255, 60, 255), IM_COL32(60, 120, 255, 255) };
     int hoveredAxis = -1;
     if (gizmo) {
-        for (const Shape& shape : shapes) {
-            if (shape.index < 0 || &objects[shape.index] != selected || !shape.model || !shape.onScreen) continue;
-            // The live model may have walked away from its start position.
-            const ImVec2 foot((shape.smin.x + shape.smax.x) * 0.5f, shape.smax.y);
-            if (Length(ImVec2(foot.x - center.x, foot.y - center.y)) > 30.0f) draw->AddLine(center, foot, IM_COL32(255, 255, 255, 120), 1.0f);
-        }
         for (int a = 0; a < 3; ++a) {
-            if (DistanceToSegment(mouse, center, ends[a]) < 7.0f && Length(ImVec2(ends[a].x - center.x, ends[a].y - center.y)) > 4.0f) {
-                hoveredAxis = a;
-            }
+            if (axes[a].valid && DistanceToSegment(mouse, center, axes[a].end) < 8.0f) hoveredAxis = a;
         }
-        if (std::fabs(mouse.x - center.x) < 7.0f && std::fabs(mouse.y - center.y) < 7.0f) hoveredAxis = 3;
+        if (std::fabs(mouse.x - center.x) < 9.0f && std::fabs(mouse.y - center.y) < 9.0f) hoveredAxis = 3;
         if (io.WantCaptureMouse) hoveredAxis = -1;
         for (int a = 0; a < 3; ++a) {
+            if (!axes[a].valid) continue;
             const bool active = (g_drag == static_cast<DragMode>(static_cast<int>(DragMode::AxisX) + a)) || hoveredAxis == a;
             const ImU32 col = active ? IM_COL32(255, 255, 255, 255) : axisColors[a];
-            draw->AddLine(center, ends[a], col, 3.0f);
-            draw->AddCircleFilled(ends[a], 5.0f, col);
+            draw->AddLine(center, axes[a].end, col, 3.5f);
+            draw->AddCircleFilled(axes[a].end, 6.0f, col);
         }
         const bool planeActive = g_drag == DragMode::PlaneXZ || hoveredAxis == 3;
-        draw->AddRectFilled(ImVec2(center.x - 6, center.y - 6), ImVec2(center.x + 6, center.y + 6),
+        draw->AddRectFilled(ImVec2(center.x - 7, center.y - 7), ImVec2(center.x + 7, center.y + 7),
                             planeActive ? IM_COL32(255, 255, 255, 255) : IM_COL32(255, 220, 60, 255));
     }
 
@@ -479,8 +504,7 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
             g_drag = hoveredAxis == 3 ? DragMode::PlaneXZ : static_cast<DragMode>(static_cast<int>(DragMode::AxisX) + hoveredAxis);
             g_dragMouseStart = mouse;
             g_dragStartPos = selected->root->pos;
-            for (int a = 0; a < 3; ++a) g_dragAxisScreen[a] = ImVec2(ends[a].x - center.x, ends[a].y - center.y);
-            g_dragAxisLength = worldLength;
+            for (int a = 0; a < 3; ++a) g_dragAxisScreen[a] = axes[a].valid ? axes[a].perUnit : ImVec2(0.0f, 0.0f);
             LE::BeginEdit(*selected);
         }
         else if (hovered >= 0) {
@@ -491,7 +515,7 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
         }
     }
 
-    // Mouse: continue a gizmo drag.
+    // Mouse: continue a gizmo drag (moves the object's position in the level).
     if (selected && g_drag != DragMode::None && g_drag != DragMode::Look) {
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
             g_drag = DragMode::None;
@@ -504,19 +528,19 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
                 const ImVec2 u = g_dragAxisScreen[0];
                 const ImVec2 v = g_dragAxisScreen[2];
                 const f32 det = u.x * v.y - u.y * v.x;
-                if (std::fabs(det) > 1.0f) {
+                if (std::fabs(det) > 1e-4f) {
                     const f32 ka = (d.x * v.y - d.y * v.x) / det;
                     const f32 kb = (u.x * d.y - u.y * d.x) / det;
-                    target.x = Snap(g_dragStartPos.x + static_cast<s32>(ka * g_dragAxisLength));
-                    target.z = Snap(g_dragStartPos.z + static_cast<s32>(kb * g_dragAxisLength));
+                    target.x = Snap(g_dragStartPos.x + static_cast<s32>(std::clamp(ka, -50000.0f, 50000.0f)));
+                    target.z = Snap(g_dragStartPos.z + static_cast<s32>(std::clamp(kb, -50000.0f, 50000.0f)));
                 }
             }
             else {
                 const int axis = static_cast<int>(g_drag) - static_cast<int>(DragMode::AxisX);
                 const ImVec2 sv = g_dragAxisScreen[axis];
                 const f32 len2 = sv.x * sv.x + sv.y * sv.y;
-                if (len2 > 1.0f) {
-                    const f32 t = (d.x * sv.x + d.y * sv.y) / len2 * g_dragAxisLength;
+                if (len2 > 1e-6f) {
+                    const f32 t = std::clamp((d.x * sv.x + d.y * sv.y) / len2, -50000.0f, 50000.0f);
                     if (axis == 0) target.x = Snap(g_dragStartPos.x + static_cast<s32>(t));
                     if (axis == 1) target.y = Snap(g_dragStartPos.y + static_cast<s32>(t * LE::GetEditorCamera().upSign));
                     if (axis == 2) target.z = Snap(g_dragStartPos.z + static_cast<s32>(t));
@@ -614,7 +638,7 @@ void RotateSelected(const std::vector<WDBParameterObject>& objects, s32 amount) 
     const WDBParameterObject* selected = FindSelected(objects);
     if (!selected || LE::IsDeleted(*selected)) return;
     LE::BeginEdit(*selected);
-    selected->root->field44 = (selected->root->field44 + amount) & 4095;
+    selected->root->field44 = (selected->root->field44 + amount) & 0xFFFF;
     MarkChanged();
 }
 
@@ -628,7 +652,10 @@ void HandleShortcuts(const std::vector<WDBParameterObject>& objects) {
     }
     if (ImGui::IsKeyPressed(ImGuiKey_F1, false)) g_showHelp = !g_showHelp;
     if (ctrl && ImGui::IsKeyPressed(ImGuiKey_Z, false)) {
-        if (LE::Undo()) MarkChanged();
+        if (io.KeyShift ? LE::Redo() : LE::Undo()) MarkChanged();
+    }
+    if (ctrl && ImGui::IsKeyPressed(ImGuiKey_Y, false)) {
+        if (LE::Redo()) MarkChanged();
     }
     if (ctrl && ImGui::IsKeyPressed(ImGuiKey_D, false)) DuplicateSelected(objects, false);
     if (ctrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) Save(false);
@@ -639,7 +666,7 @@ void HandleShortcuts(const std::vector<WDBParameterObject>& objects) {
     if (!ctrl && ImGui::IsKeyPressed(ImGuiKey_F, false)) {
         if (const WDBParameterObject* selected = FindSelected(objects)) LE::FocusCameraOn(selected->root->pos);
     }
-    if (!ctrl && ImGui::IsKeyPressed(ImGuiKey_R, false)) RotateSelected(objects, io.KeyShift ? -1024 : 1024);
+    if (!ctrl && ImGui::IsKeyPressed(ImGuiKey_R, false)) RotateSelected(objects, io.KeyShift ? -0x4000 : 0x4000);
     if (io.WantCaptureKeyboard) return; // arrows navigate ImGui windows when one has focus
     const f32 up = LE::GetEditorCamera().upSign;
     if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) Nudge(objects, -1, 0, 0);
@@ -678,10 +705,38 @@ void DrawToolbar(const std::vector<WDBParameterObject>& objects) {
     if (ImGui::Button(Label("Apply (save + reload)", "3E_LE_APPLY", "3E_LE_Apply").c_str())) Save(true);
     ImGui::SameLine();
     ImGui::BeginDisabled(!LE::CanUndo());
-    if (ImGui::Button(Label("Undo", "3E_LE_UNDO", "3E_LE_Undo").c_str())) {
+    if (ImGui::ArrowButton("##undo", ImGuiDir_Left) || false) {
         if (LE::Undo()) MarkChanged();
     }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", Text("Undo (Ctrl+Z)", "3E_LE_UNDO").c_str());
     ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!LE::CanRedo());
+    if (ImGui::ArrowButton("##redo", ImGuiDir_Right)) {
+        if (LE::Redo()) MarkChanged();
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", Text("Redo (Ctrl+Y)", "3E_LE_REDO").c_str());
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.6f, 0.2f, 0.15f, 1.0f));
+    if (ImGui::Button(Label("Restore original", "3E_LE_RESTORE", "3E_LE_Restore").c_str())) ImGui::OpenPopup("3E_LE_RestorePopup");
+    ImGui::PopStyleColor();
+    if (ImGui::BeginPopup("3E_LE_RestorePopup")) {
+        ImGui::TextUnformatted(Text("Return this level part to the original game? Your edits in this mod are removed.", "3E_LE_RESTOREQ").c_str());
+        ImGui::Checkbox(Label("All levels of this mod", "3E_LE_RESTOREALL", "3E_LE_RestoreAll").c_str(), &g_restoreWholeMod);
+        if (ImGui::Button(Label("Yes, restore", "3E_LE_RESTOREYES", "3E_LE_RestoreYes").c_str())) {
+            std::string message;
+            if (LE::RestoreOriginal(g_modName, g_restoreWholeMod, message)) {
+                g_hasSelection = false;
+                SetStatus(Text("Restored to the original game.", "3E_LE_RESTORED"), false);
+            }
+            else SetStatus(message, true);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(Label("Cancel", "3E_LE_CANCEL", "3E_LE_Cancel").c_str())) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
     ImGui::SameLine();
     if (ImGui::Button(Label("Discard", "3E_LE_DISCARD", "3E_LE_Discard").c_str())) {
         if (LE::ReloadCurrentPetal()) SetStatus(Text("Unsaved changes discarded.", "3E_LE_DISCARDED"), false);
@@ -1006,7 +1061,7 @@ void DrawHelp() {
             { "Drag the arrows / yellow square", "3E_LE_K_DRAG", "move on X Y Z / on the ground" },
             { "Arrows, Page Up / Down", "3E_LE_K_NUDGE", "nudge the selection" },
             { "R / Shift+R", "3E_LE_K_ROT", "rotate 90 degrees" },
-            { "Delete, Ctrl+D, Ctrl+Z", "3E_LE_K_EDIT", "delete, duplicate, undo" },
+            { "Delete, Ctrl+D, Ctrl+Z, Ctrl+Y", "3E_LE_K_EDIT", "delete, duplicate, undo, redo" },
             { "F, Esc", "3E_LE_K_FOCUS", "focus, deselect" },
             { "Tab", "3E_LE_K_TAB", "switch editor camera / play as Jackie" },
             { "Ctrl+S, F5", "3E_LE_K_SAVE", "save, apply (save + reload)" },
@@ -1025,6 +1080,30 @@ void DrawHelp() {
     ImGui::End();
 }
 
+void RequestLoad(int choiceIndex) {
+    World* world = g_game ? g_game->GetWorld() : nullptr;
+    const GameState state = g_game ? g_game->GetState() : GameState::PrePlay;
+    if (!world || (state != GameState::PrePlay && state != GameState::Play)) {
+        SetStatus(Text("Start a game first, then load a level from here.", "3E_LE_NEEDGAME"), true);
+        g_pendingNewLevel = false;
+        return;
+    }
+    const LevelChoice& choice = kLevels[choiceIndex];
+    const s32 levelIndex = world->LevelIDToIndex(choice.levelID);
+    if (levelIndex < 0) {
+        SetStatus(Text("This level is not available.", "3E_LE_NOLEVEL"), true);
+        g_pendingNewLevel = false;
+        return;
+    }
+    const s32 petalCount = world->GetLevelPetalCountFromIndex(static_cast<u32>(levelIndex));
+    const u32 petal = (choice.petalIndex < petalCount) ? static_cast<u32>(choice.petalIndex) : 0u;
+    world->SetTargetLevelPetal(static_cast<u32>(levelIndex), petal);
+    world->ResetLevel();
+    g_game->SetState(GameState::QueueLevelPetalLoad);
+    g_hasSelection = false;
+    SetStatus(Text("Loading level...", "3E_LE_LOADING"), false);
+}
+
 void DrawLevelPicker() {
     const int levelCount = static_cast<int>(sizeof(kLevels) / sizeof(kLevels[0]));
     g_levelChoice = std::clamp(g_levelChoice, 0, levelCount - 1);
@@ -1036,32 +1115,60 @@ void DrawLevelPicker() {
         ImGui::EndCombo();
     }
     ImGui::SameLine();
-    if (ImGui::Button(Label("Load", "3E_LE_LOAD", "3E_LE_LoadBtn").c_str())) {
-        World* world = g_game ? g_game->GetWorld() : nullptr;
-        const GameState state = g_game ? g_game->GetState() : GameState::PrePlay;
-        if (!world || (state != GameState::PrePlay && state != GameState::Play)) {
-            SetStatus(Text("Start a game first, then load a level from here.", "3E_LE_NEEDGAME"), true);
-            return;
-        }
-        const LevelChoice& choice = kLevels[g_levelChoice];
-        const s32 levelIndex = world->LevelIDToIndex(choice.levelID);
-        if (levelIndex < 0) {
-            SetStatus(Text("This level is not available.", "3E_LE_NOLEVEL"), true);
-            return;
-        }
-        const s32 petalCount = world->GetLevelPetalCountFromIndex(static_cast<u32>(levelIndex));
-        const u32 petal = (choice.petalIndex < petalCount) ? static_cast<u32>(choice.petalIndex) : 0u;
-        world->SetTargetLevelPetal(static_cast<u32>(levelIndex), petal);
-        world->ResetLevel();
-        g_game->SetState(GameState::QueueLevelPetalLoad);
+    if (ImGui::Button(Label("Load", "3E_LE_LOAD", "3E_LE_LoadBtn").c_str())) RequestLoad(g_levelChoice);
+}
+
+bool ChoiceIsLoaded(int choiceIndex) {
+    const LevelChoice& choice = kLevels[choiceIndex];
+    return LE::HasCapture() && LE::CapturedLevelID() == choice.levelID
+        && static_cast<s32>(LE::CapturedPetalIndex()) == choice.petalIndex;
+}
+
+void RunPendingNewLevel() {
+    if (!g_pendingNewLevel || !LE::IsEditorModeActive() || !ChoiceIsLoaded(g_pendingChoice)) return;
+    g_pendingNewLevel = false;
+    std::string message;
+    if (LE::BuildEmptyLevel(g_newLevelName, message)) {
+        std::snprintf(g_modName, sizeof(g_modName), "%s", g_newLevelName);
         g_hasSelection = false;
-        SetStatus(Text("Loading level...", "3E_LE_LOADING"), false);
+        SetStatus(Format("New level \"%s\" created (%s objects removed). Add characters and objects from the add bar, then Apply.",
+                         "3E_LE_NEWDONE", g_newLevelName, message.c_str()), false);
+    }
+    else SetStatus(message, true);
+}
+
+void DrawNewLevel() {
+    ImGui::SeparatorText(Text("New level", "3E_LE_NEWLEVEL").c_str());
+    ImGui::TextWrapped("%s", Text("Starts an empty level on the chosen map: enemies, bosses, generators and items are removed "
+                                  "(Jackie, doors and zones stay). It is saved as its own mod with this name; fill it from the add bar.",
+                                  "3E_LE_NEWHELP").c_str());
+    ImGui::SetNextItemWidth(200.0f);
+    ImGui::InputText(Label("Level name", "3E_LE_NEWNAME", "3E_LE_NewName").c_str(), g_newLevelName, sizeof(g_newLevelName));
+    ImGui::TextDisabled("%s", Format("Map: %s", "3E_LE_NEWMAP", kLevels[g_levelChoice].label).c_str());
+    if (ImGui::Button(Label("Create new empty level", "3E_LE_NEWBTN", "3E_LE_NewBtn").c_str(), ImVec2(260.0f, 30.0f))) {
+        if (!LE::IsValidModName(g_newLevelName)) {
+            SetStatus(Text("Invalid level name (letters, numbers, - and _ only).", "3E_LE_BADNAME"), true);
+        }
+        else {
+            g_pendingNewLevel = true;
+            g_pendingChoice = g_levelChoice;
+            LE::SetEditorOpen(true);
+            if (!ChoiceIsLoaded(g_levelChoice)) RequestLoad(g_levelChoice);
+        }
     }
 }
 
 } // namespace
 
 namespace ThreeChanLevelEditorUI {
+
+bool IsWindowOpen() {
+    return g_windowOpen;
+}
+
+void SetWindowOpen(bool open) {
+    g_windowOpen = open;
+}
 
 void DrawTab() {
     ImGui::TextWrapped("%s", Text("Visual level editor: fly around the level, click objects, drag them with the arrows, "
@@ -1079,6 +1186,7 @@ void DrawTab() {
     if (!LE::HasCapture()) {
         ImGui::TextDisabled("%s", Text("Load a level to start editing.", "3E_LE_START").c_str());
     }
+    DrawNewLevel();
     ImGui::Separator();
     ImGui::TextWrapped("%s", Text("Sample level: keeps this map and adds a ring of different characters from the whole game "
                                   "and extra items around Jackie's start, saved as the mod 3EChanArena.", "3E_LE_ARENAHELP").c_str());
@@ -1096,6 +1204,12 @@ void DrawTab() {
 }
 
 void DrawEditor() {
+    RunPendingNewLevel();
+    if (g_windowOpen) {
+        ImGui::SetNextWindowSize(ImVec2(460.0f, 0.0f), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin(Label("Level Editor", "3E_LE_TAB", "3E_LE_MainWindow").c_str(), &g_windowOpen)) DrawTab();
+        ImGui::End();
+    }
     if (!LE::IsEditorOpen()) return;
 
     if (!LE::IsEditorModeActive()) {

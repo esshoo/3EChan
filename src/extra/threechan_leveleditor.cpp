@@ -74,6 +74,7 @@ struct UndoStep {
     ObjectValues before;
 };
 
+std::vector<UndoStep> g_redo;
 Capture g_capture;
 std::vector<UndoStep> g_undo;
 UndoStep g_remembered;
@@ -180,6 +181,7 @@ void PushUndo(const WDBParameterObject& object, bool created) {
     step.before = ReadValues(object);
     g_undo.push_back(std::move(step));
     if (g_undo.size() > 256) g_undo.erase(g_undo.begin());
+    g_redo.clear();
 }
 
 void SyncLiveThing(const WDBParameterObject& object, const LVector& oldPos) {
@@ -622,11 +624,35 @@ bool Undo() {
         g_undo.pop_back();
         WDBParameterObject object;
         if (!FindLiveObject(step.kind, step.name, step.ordinal, object)) continue;
+        UndoStep redo = step;
+        redo.before = ReadValues(object); // state to go back to on redo
+        g_redo.push_back(std::move(redo));
         if (step.created) {
             object.root->type = kDeletedMarker;
             object.root->subType = kDeletedMarker;
             return true;
         }
+        const LVector oldPos = object.root->pos;
+        WriteValues(object, step.before);
+        SyncLiveThing(object, oldPos);
+        return true;
+    }
+    return false;
+}
+
+bool CanRedo() {
+    return !g_redo.empty();
+}
+
+bool Redo() {
+    while (!g_redo.empty()) {
+        UndoStep step = std::move(g_redo.back());
+        g_redo.pop_back();
+        WDBParameterObject object;
+        if (!FindLiveObject(step.kind, step.name, step.ordinal, object)) continue;
+        UndoStep undo = step;
+        undo.before = ReadValues(object);
+        g_undo.push_back(std::move(undo));
         const LVector oldPos = object.root->pos;
         WriteValues(object, step.before);
         SyncLiveThing(object, oldPos);
@@ -817,11 +843,9 @@ LVector GetPlacementPoint() {
              static_cast<s32>(g_camera.z + fz * distance) };
 }
 
-void UpdateEditorFrame() {
-    if (!IsEditorCameraActive()) return;
-    Camera* camera = g_display ? g_display->GetCamera() : nullptr;
-    if (!camera) return;
-
+namespace {
+void EnsureEditorCamera(Camera& cameraRef) {
+    Camera* camera = &cameraRef;
     if (!g_camera.valid) {
         // Start from the current game view.
         const LVector& eye = camera->GetPosition();
@@ -839,13 +863,29 @@ void UpdateEditorFrame() {
         g_camera.pitch = std::atan2(g_camera.upSign * dy, std::sqrt(dx * dx + dz * dz));
         g_camera.valid = true;
     }
+}
 
+void PoseFromEditorCamera(Camera& camera) {
+    EnsureEditorCamera(camera);
     f32 fx, fy, fz;
     GetCameraForward(fx, fy, fz);
     const LVector eye = { static_cast<s32>(g_camera.x), static_cast<s32>(g_camera.y), static_cast<s32>(g_camera.z) };
-    const LVector target = { static_cast<s32>(g_camera.x + fx * 1024.0f), static_cast<s32>(g_camera.y + fy * 1024.0f),
-                             static_cast<s32>(g_camera.z + fz * 1024.0f) };
-    camera->ThreeChanApplyExternalPose(eye, target, camera->GetCurFOV(), true);
+    const LVector target = { static_cast<s32>(g_camera.x + fx * 4096.0f), static_cast<s32>(g_camera.y + fy * 4096.0f),
+                             static_cast<s32>(g_camera.z + fz * 4096.0f) };
+    camera.ThreeChanApplyExternalPose(eye, target, camera.GetCurFOV(), true);
+}
+} // namespace
+
+void ApplyEditorPose(Camera& camera) {
+    if (!IsEditorCameraActive()) return;
+    PoseFromEditorCamera(camera);
+}
+
+void UpdateEditorFrame() {
+    if (!IsEditorCameraActive()) return;
+    Camera* camera = g_display ? g_display->GetCamera() : nullptr;
+    if (!camera) return;
+    PoseFromEditorCamera(*camera);
     camera->Update();
 }
 
@@ -892,6 +932,52 @@ bool GetObjectBounds(const WDBParameterObject& object, LVector& outMin, LVector&
     outMin = { p.x - 48, p.y - 48, p.z - 48 };
     outMax = { p.x + 48, p.y + 48, p.z + 48 };
     return false;
+}
+
+bool GetObjectCorners(const WDBParameterObject& object, LVector outCorners[8], LVector& outAnchor) {
+    auto fill = [&](const LVector& base, s32 x0, s32 x1, s32 y0, s32 y1, s32 z0, s32 z1, s32 angle) {
+        const f32 a = static_cast<f32>(angle) * (6.2831853f / 65536.0f);
+        const f32 cs = std::cos(a), sn = std::sin(a);
+        for (int i = 0; i < 8; ++i) {
+            const f32 lx = static_cast<f32>((i & 1) ? x1 : x0);
+            const f32 lz = static_cast<f32>((i & 4) ? z1 : z0);
+            // Same rotation as Obstacle::FillBoxCentre.
+            outCorners[i] = { base.x + static_cast<s32>(cs * lx + sn * lz), base.y + ((i & 2) ? y1 : y0),
+                              base.z + static_cast<s32>(-sn * lx + cs * lz) };
+        }
+    };
+    if (Thing* thing = FindLiveThing(object)) {
+        const LVector& p = thing->pos;
+        outAnchor = p;
+        if (thing->thingType <= 28u) {
+            // Humanoid collision cylinder: radius, lower and upper Y offsets.
+            const tagCollisionCylinder& cyl =
+                *reinterpret_cast<const tagCollisionCylinder*>(&static_cast<const Humanoid*>(thing)->collBboxMin);
+            const s32 r = cyl.radius > 20 ? cyl.radius : 175;
+            s32 y0 = cyl.lowerY, y1 = cyl.upperY;
+            if (y0 == y1) { y0 = 0; y1 = 768; }
+            // Same offsets the game uses for collision.
+            fill(p, -r, r, std::min(y0, y1), std::max(y0, y1), -r, r, 0);
+            if (std::abs(y1 - y0) < 64) fill(p, -r, r, 0, 768, -r, r, 0);
+            return true;
+        }
+        if (const Obstacle* obstacle = dynamic_cast<const Obstacle*>(thing)) {
+            const tagCollisionBox& b = obstacle->collBox;
+            if (b.minX <= b.maxX && b.minY <= b.maxY && b.minZ <= b.maxZ) {
+                fill(p, b.minX, b.maxX, b.minY, b.maxY, b.minZ, b.maxZ, thing->orientation.y);
+                return true;
+            }
+        }
+        const s32 r = (thing->collisionRadius != INVALID_HANDLE && thing->collisionRadius > 0)
+            ? std::max<s32>(thing->collisionRadius, 60) : 80;
+        fill(p, -r, r, -r, r, -r, r, 0);
+        return true;
+    }
+    outAnchor = object.root->pos;
+    LVector lo, hi;
+    const bool model = GetObjectBounds(object, lo, hi);
+    fill({ 0, 0, 0 }, lo.x, hi.x, lo.y, hi.y, lo.z, hi.z, 0);
+    return model;
 }
 
 // ---- whole-game templates --------------------------------------------------
@@ -1112,6 +1198,62 @@ bool BuildSampleLevel(std::string& message) {
     }
     ReloadCurrentPetal();
     message = "Sample level created: " + std::to_string(added) + " new objects saved to " + path;
+    return true;
+}
+
+
+bool BuildEmptyLevel(const std::string& modName, std::string& message) {
+    if (!HasCapture() || !CaptureMatchesWorld()) {
+        message = "Load a level first.";
+        return false;
+    }
+    if (!IsValidModName(modName)) {
+        message = "Invalid level name (letters, numbers, - and _ only).";
+        return false;
+    }
+    u32 removed = 0;
+    for (const WDBParameterObject& object : CollectLiveObjects()) {
+        const Category category = GetCategory(object);
+        if (category != Category::Enemy && category != Category::Boss && category != Category::Generator
+            && category != Category::Pickup) {
+            continue;
+        }
+        if (!CanDelete(object) || IsDeleted(object)) continue;
+        DeleteObject(object);
+        ++removed;
+    }
+    std::string path, error;
+    u32 count = 0;
+    if (!SaveMod(modName, path, count, error)) {
+        message = error;
+        return false;
+    }
+    g_undo.clear();
+    g_redo.clear();
+    ReloadCurrentPetal();
+    message = std::to_string(removed);
+    return true;
+}
+
+bool RestoreOriginal(const std::string& modName, bool wholeMod, std::string& message) {
+    if (!HasCapture() || !CaptureMatchesWorld()) {
+        message = "Load a level first.";
+        return false;
+    }
+    if (IsValidModName(modName)) {
+        std::error_code ec;
+        if (wholeMod) std::filesystem::remove_all(std::filesystem::path(std::string(apppaths::kModsDir) + "/" + modName), ec);
+        else std::filesystem::remove(std::filesystem::path(BuildModFilePath(modName)), ec);
+#ifdef MOD_LOADER
+        ModLoader::Instance().Reload();
+#endif
+    }
+    g_undo.clear();
+    g_redo.clear();
+    if (!ReloadCurrentPetal()) {
+        message = "The level could not be reloaded now.";
+        return false;
+    }
     return true;
 }
 

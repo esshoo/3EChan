@@ -8,6 +8,7 @@
 
 class Database;
 class Thing;
+class Camera;
 
 // 3EChan visual level editor.
 //
@@ -74,6 +75,8 @@ bool RevertObject(const WDBParameterObject& object);
 
 bool Undo();
 bool CanUndo();
+bool CanRedo();
+bool Redo();
 
 // Replaces a string attribute value (the database owns attribute strings).
 void SetAttributeString(DBRoot* root, u32 attribIndex, const char* value);
@@ -129,6 +132,15 @@ void UpdateEditorFrame();
 // Returns true when the box comes from a live model.
 bool GetObjectBounds(const WDBParameterObject& object, LVector& outMin, LVector& outMax);
 
+// The 8 corners of the box around an object (rotated with the model when it
+// has one). Corner index bits: 1 = +x side, 2 = top, 4 = +z side.
+// outAnchor is where the model stands (live position) or the object position.
+bool GetObjectCorners(const WDBParameterObject& object, LVector outCorners[8], LVector& outAnchor);
+
+// Applies the editor camera pose to the game camera (called from the camera's
+// think while the editor camera is active, so the game camera does not fight it).
+void ApplyEditorPose(Camera& camera);
+
 // ---- whole-game templates --------------------------------------------------
 
 struct GlobalTemplate {
@@ -157,5 +169,15 @@ bool AddCopyOf(const WDBParameterObject& object, const LVector& pos, WDBParamete
 // characters from the whole game and extra pickups around Jackie's start
 // point, saved as the mod "3EChanArena" and applied.
 bool BuildSampleLevel(std::string& message);
+
+// New empty level: removes every enemy, boss, generator and pickup of the
+// loaded level part (the map, Jackie, doors and zones stay) and saves it as
+// its own mod, ready to be filled from the add bar.
+bool BuildEmptyLevel(const std::string& modName, std::string& message);
+
+// Restores the loaded level part to the original game: drops unsaved edits,
+// deletes this part's file from the mod, reloads.
+// wholeMod: removes every level part of the mod, not only this one.
+bool RestoreOriginal(const std::string& modName, bool wholeMod, std::string& message);
 
 }

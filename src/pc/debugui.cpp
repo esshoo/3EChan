@@ -1551,6 +1551,12 @@ void DebugUI::Draw() {
         if (ImGui::BeginMenu(ImGuiLocalization::Label("Windows", "IM_WIN", "DBG_Windows").c_str())) {
             ImGui::MenuItem(ImGuiLocalization::Label("Game", "IM_GAME", "DBG_GameMenu").c_str(), nullptr, &sShowGame);
             ImGui::MenuItem("3EChan", nullptr, &sShowThreeChan);
+            {
+                bool levelEditor = ThreeChanLevelEditorUI::IsWindowOpen();
+                if (ImGui::MenuItem(ImGuiLocalization::Label("Level Editor", "3E_LE_TAB", "3E_LE_MenuItem").c_str(), nullptr, &levelEditor)) {
+                    ThreeChanLevelEditorUI::SetWindowOpen(levelEditor);
+                }
+            }
             ImGui::MenuItem(ImGuiLocalization::Label("Player", "IM_PLAYER", "DBG_PlayerMenu").c_str(), nullptr, &sShowPlayer);
             ImGui::MenuItem(ImGuiLocalization::Label("Particles", "IM_PARTICLE", "DBG_ParticlesMenu").c_str(), nullptr, &sShowParticles);
             ImGui::MenuItem(ImGuiLocalization::Label("Effects", "IM_EFFECTS", "DBG_EffectsMenu").c_str(), nullptr, &sShowEffects);

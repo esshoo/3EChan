@@ -69,7 +69,7 @@ edited through the typed parameter JSON when available.
 
 ## 3EChan Level Editor
 
-Press **Ctrl+M** for the DebugUI, open **Windows > 3EChan > Level Editor**,
+Press **Ctrl+M** for the DebugUI, open **Windows > Level Editor** (under 3EChan),
 load a level and press **Open visual editor**. The level keeps running; the
 view switches to an editor camera and the player gets no input until you press
 **Tab** (play as Jackie) — Tab again returns to the editor camera.

@@ -1,6 +1,7 @@
 #include "extra/threechan_camera.h"
 
 #include "extra/threechan_tuning.h"
+#include "extra/threechan_leveleditor.h"
 
 #include "ai/player.h"
 
@@ -1240,6 +1241,13 @@ namespace ThreeChanCamera {
 
 bool HandleGameplayCamera(
     Camera& camera) {
+
+    // 3EChan level editor: its fly camera owns the view; the gameplay camera
+    // must not move toward Jackie underneath it (that caused shaking).
+    if (ThreeChanLevelEditor::IsEditorCameraActive()) {
+        ThreeChanLevelEditor::ApplyEditorPose(camera);
+        return true;
+    }
 
     if (!OverridesEnabled()) {
         RestoreOriginalModeIfNeeded(

@@ -1,5 +1,4 @@
 #include "pc/threechan_ui.h"
-#include "pc/threechan_leveleditor_ui.h"
 #include "pc/imgui_localization.h"
 #include "pc/inputaction.h"
 #include "gen/game.h"
@@ -1398,11 +1397,6 @@ void Draw(bool* open) {
 
         if (ImGui::BeginTabItem(ImGuiLocalization::Label("Camera", "IM_CAMERA", "3E_TabCamera").c_str())) {
             DrawCameraTab(settings);
-            ImGui::EndTabItem();
-        }
-
-        if (ImGui::BeginTabItem(ImGuiLocalization::Label("Level Editor", "3E_LE_TAB", "3E_TabLevelEditor").c_str())) {
-            ThreeChanLevelEditorUI::DrawTab();
             ImGui::EndTabItem();
         }
 
