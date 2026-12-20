@@ -1,19 +1,42 @@
 #include "extra/threechan_leveleditor.h"
 
+#include "ai/player.h"
+#include "ai/thing.h"
+#include "gen/ai.h"
+#include "gen/camera.h"
 #include "gen/database.h"
+#include "gen/display.h"
 #include "gen/game.h"
 #include "gen/world.h"
 #include "extra/modloader.h"
 #include "pc/apppaths.h"
+#include "pc/debugui.h"
 #include "pc/log.h"
 
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <unordered_map>
+#include <utility>
 
 namespace {
+
+constexpr u16 kDeletedMarker = 0xFFFF;
+
+struct ObjectValues {
+    u16 type = 0;
+    u16 subType = 0;
+    LVector pos = {};
+    s32 field40 = 0;
+    s32 field44 = 0;
+    s32 field48 = 0;
+    s32 radius = 0;
+    LVector boundsMin = {};
+    LVector boundsMax = {};
+};
 
 struct OriginalAttribute {
     u16 id = 0;
@@ -24,16 +47,8 @@ struct OriginalAttribute {
 
 struct OriginalObject {
     std::string serialized;
-    u16 type = 0;
-    u16 subType = 0;
-    LVector pos = {};
-    s32 field40 = 0;
-    s32 field44 = 0;
-    s32 field48 = 0;
+    ObjectValues values;
     std::vector<OriginalAttribute> attributes;
-    s32 radius = 0;
-    LVector boundsMin = {};
-    LVector boundsMax = {};
 };
 
 struct Capture {
@@ -44,31 +59,85 @@ struct Capture {
     std::unordered_map<std::string, OriginalObject> objects;
 };
 
+struct UndoStep {
+    std::string kind;
+    std::string name;
+    u32 ordinal = 0;
+    bool created = false; // undo removes an object this step added
+    ObjectValues before;
+};
+
 Capture g_capture;
+std::vector<UndoStep> g_undo;
+UndoStep g_remembered;
+bool g_rememberedValid = false;
+bool g_editorOpen = false;
+ThreeChanLevelEditor::EditorCamera g_camera;
 
 bool IsKind(const WDBParameterObject& object, const char* kind) {
     return object.kind && std::strcmp(object.kind, kind) == 0;
 }
 
-std::string Identity(const WDBParameterObject& object) {
-    std::string key = object.kind ? object.kind : "";
+bool IsVolumeLike(const WDBParameterObject& object) {
+    return IsKind(object, "volume") || IsKind(object, "block");
+}
+
+std::string Identity(const char* kind, const char* name, u32 ordinal) {
+    std::string key = kind ? kind : "";
     key += '\n';
-    key += object.root ? object.root->GetName() : "";
+    key += name ? name : "";
     key += '\n';
-    key += std::to_string(object.ordinal);
+    key += std::to_string(ordinal);
     return key;
+}
+
+std::string Identity(const WDBParameterObject& object) {
+    return Identity(object.kind, object.root ? object.root->GetName() : "", object.ordinal);
+}
+
+ObjectValues ReadValues(const WDBParameterObject& object) {
+    ObjectValues values;
+    const DBRoot* root = object.root;
+    values.type = root->type;
+    values.subType = root->subType;
+    values.pos = root->pos;
+    values.field40 = root->field40;
+    values.field44 = root->field44;
+    values.field48 = root->field48;
+    if (IsKind(object, "sphere")) {
+        values.radius = static_cast<const DBSphere*>(root)->radius;
+    }
+    else if (IsVolumeLike(object)) {
+        const DBVolume* volume = static_cast<const DBVolume*>(root);
+        values.boundsMin = volume->bboxMin;
+        values.boundsMax = volume->bboxMax;
+    }
+    return values;
+}
+
+void WriteValues(const WDBParameterObject& object, const ObjectValues& values) {
+    DBRoot* root = object.root;
+    root->type = values.type;
+    root->subType = values.subType;
+    root->pos = values.pos;
+    root->field40 = values.field40;
+    root->field44 = values.field44;
+    root->field48 = values.field48;
+    if (IsKind(object, "sphere")) {
+        static_cast<DBSphere*>(root)->radius = values.radius;
+    }
+    else if (IsVolumeLike(object)) {
+        DBVolume* volume = static_cast<DBVolume*>(root);
+        volume->bboxMin = values.boundsMin;
+        volume->bboxMax = values.boundsMax;
+    }
 }
 
 OriginalObject CaptureObject(const WDBParameterObject& object) {
     OriginalObject original;
-    const DBRoot* root = object.root;
     original.serialized = SerializeWDBParameterObject(object);
-    original.type = root->type;
-    original.subType = root->subType;
-    original.pos = root->pos;
-    original.field40 = root->field40;
-    original.field44 = root->field44;
-    original.field48 = root->field48;
+    original.values = ReadValues(object);
+    const DBRoot* root = object.root;
     for (u32 i = 0; i < root->attribCount; ++i) {
         const DBAttrib& attrib = root->attribs[i];
         OriginalAttribute copy;
@@ -78,15 +147,12 @@ OriginalObject CaptureObject(const WDBParameterObject& object) {
         if (attrib.type == 0 && attrib.strValue) copy.text = attrib.strValue;
         original.attributes.push_back(std::move(copy));
     }
-    if (IsKind(object, "sphere")) {
-        original.radius = static_cast<const DBSphere*>(root)->radius;
-    }
-    else if (IsKind(object, "volume") || IsKind(object, "block")) {
-        const DBVolume* volume = static_cast<const DBVolume*>(root);
-        original.boundsMin = volume->bboxMin;
-        original.boundsMax = volume->bboxMax;
-    }
     return original;
+}
+
+const OriginalObject* FindOriginal(const WDBParameterObject& object) {
+    const auto it = g_capture.objects.find(Identity(object));
+    return it == g_capture.objects.end() ? nullptr : &it->second;
 }
 
 bool CaptureMatchesWorld() {
@@ -97,12 +163,78 @@ bool CaptureMatchesWorld() {
         && world->GetCurrentPetalIndex() == g_capture.petalIndex;
 }
 
+void PushUndo(const WDBParameterObject& object, bool created) {
+    UndoStep step;
+    step.kind = object.kind;
+    step.name = object.root->GetName();
+    step.ordinal = object.ordinal;
+    step.created = created;
+    step.before = ReadValues(object);
+    g_undo.push_back(std::move(step));
+    if (g_undo.size() > 256) g_undo.erase(g_undo.begin());
+}
+
+void SyncLiveThing(const WDBParameterObject& object, const LVector& oldPos) {
+    Thing* thing = ThreeChanLevelEditor::FindLiveThing(object);
+    if (!thing) return;
+    thing->pos.x += object.root->pos.x - oldPos.x;
+    thing->pos.y += object.root->pos.y - oldPos.y;
+    thing->pos.z += object.root->pos.z - oldPos.z;
+    thing->UpdatePosition();
+}
+
+Thing* FindThingIn(ccList& list, u32 nameCRC, const LVector& near, s64& bestDistance) {
+    Thing* best = nullptr;
+    for (ccMinNode* node = list.head; node; node = node->next) {
+        Thing* thing = static_cast<Thing*>(static_cast<ccNode*>(node));
+        if (!thing || thing->GetNameCRC() != nameCRC) continue;
+        const s64 dx = static_cast<s64>(thing->pos.x) - near.x;
+        const s64 dy = static_cast<s64>(thing->pos.y) - near.y;
+        const s64 dz = static_cast<s64>(thing->pos.z) - near.z;
+        const s64 distance = dx * dx + dy * dy + dz * dz;
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            best = thing;
+        }
+    }
+    return best;
+}
+
+std::string AddedRecord(const WDBParameterObject& object) {
+    std::string text = SerializeWDBParameterObject(object);
+    if (text.empty() || text.back() != '}') return text;
+    text.pop_back();
+    text += ",\"added\":true,\"attributeOrder\":[";
+    for (u32 i = 0; i < object.root->attribCount; ++i) {
+        if (i) text += ',';
+        text += std::to_string(object.root->attribs[i].id);
+    }
+    text += "]}";
+    return text;
+}
+
+std::string DeletedRecord(const WDBParameterObject& object) {
+    std::string text = "{\"kind\":\"";
+    text += object.kind;
+    text += "\",\"name\":\"";
+    for (const char* c = object.root->GetName(); c && *c; ++c) {
+        if (*c == '"' || *c == '\\') text += '\\';
+        text += *c;
+    }
+    text += "\",\"ordinal\":" + std::to_string(object.ordinal) + ",\"deleted\":true}";
+    return text;
+}
+
 } // namespace
 
 namespace ThreeChanLevelEditor {
 
+// ---- capture ------------------------------------------------------------------
+
 void OnPetalScanned(Database* database, s32 levelID, u32 petalIndex) {
     g_capture = {};
+    g_undo.clear();
+    g_rememberedValid = false;
     if (!database) return;
 
     g_capture.levelID = levelID;
@@ -131,10 +263,30 @@ std::vector<WDBParameterObject> CollectLiveObjects() {
     return CollectWDBParameterObjects(g_database);
 }
 
+bool FindLiveObject(const std::string& kind, const std::string& name, u32 ordinal, WDBParameterObject& out) {
+    for (const WDBParameterObject& object : CollectLiveObjects()) {
+        if (object.ordinal == ordinal && kind == object.kind && name == object.root->GetName()) {
+            out = object;
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- state ----------------------------------------------------------------------
+
+bool IsAdded(const WDBParameterObject& object) {
+    return object.root && !FindOriginal(object);
+}
+
+bool IsDeleted(const WDBParameterObject& object) {
+    return object.root && object.root->type == kDeletedMarker && object.root->subType == kDeletedMarker;
+}
+
 bool IsChanged(const WDBParameterObject& object) {
-    const auto it = g_capture.objects.find(Identity(object));
-    if (it == g_capture.objects.end()) return false;
-    return it->second.serialized != SerializeWDBParameterObject(object);
+    const OriginalObject* original = FindOriginal(object);
+    if (!original) return !IsDeleted(object); // added (an added+deleted object is gone)
+    return original->serialized != SerializeWDBParameterObject(object);
 }
 
 u32 CountChanged() {
@@ -143,6 +295,258 @@ u32 CountChanged() {
         if (IsChanged(object)) ++count;
     }
     return count;
+}
+
+bool CanDelete(const WDBParameterObject& object) {
+    return IsKind(object, "point") || IsKind(object, "sphere") || IsKind(object, "volume")
+        || IsKind(object, "mesh") || IsKind(object, "line");
+}
+
+bool CanDuplicate(const WDBParameterObject& object) {
+    return CanDelete(object) && !IsDeleted(object);
+}
+
+Category GetCategory(const WDBParameterObject& object) {
+    const DBRoot* root = object.root;
+    if (!root) return Category::Other;
+    if (root->type == 6) {
+        const u16 sub = root->subType;
+        if (sub == AITypes::TT_PLAYER) return Category::Player;
+        if (sub == AITypes::TT_GRONTAR || sub == AITypes::TT_PAUL || sub == AITypes::TT_OSCAR
+            || sub == AITypes::TT_DANTE || sub == AITypes::TT_BUTCH || sub == AITypes::TT_BOSS) {
+            return Category::Boss;
+        }
+        if (sub >= AITypes::TT_HUMANOID_FIRST && sub <= AITypes::TT_HUMANOID_LAST) return Category::Enemy;
+        if (sub == AITypes::TT_GENERATOR || sub == AITypes::TT_ENEMYGENERATOR || sub == AITypes::TT_THROWGENERATOR) {
+            return Category::Generator;
+        }
+        if (sub == AITypes::TT_COLLECTIBLE || sub == AITypes::TT_COLLECTIBLE_OBJ
+            || (sub >= AITypes::TT_OBSTACLE_FIRST && sub <= AITypes::TT_OBSTACLE_LAST)) {
+            return Category::Pickup;
+        }
+        if (sub == AITypes::TT_DOOR || sub == AITypes::TT_TELEPORTER || sub == AITypes::TT_TRAPDOOR) {
+            return Category::Door;
+        }
+        return Category::Interactive;
+    }
+    if (IsVolumeLike(object)) return Category::Zone;
+    if (IsKind(object, "point") || IsKind(object, "sphere") || IsKind(object, "path")) return Category::Point;
+    if (IsKind(object, "mesh")) return Category::Mesh;
+    return Category::Other;
+}
+
+const char* GetCategoryName(Category category) {
+    switch (category) {
+        case Category::Player: return "Player";
+        case Category::Enemy: return "Enemies";
+        case Category::Boss: return "Bosses";
+        case Category::Generator: return "Generators";
+        case Category::Pickup: return "Pickups";
+        case Category::Door: return "Doors";
+        case Category::Interactive: return "Interactive";
+        case Category::Zone: return "Zones";
+        case Category::Point: return "Points";
+        case Category::Mesh: return "Meshes";
+        default: return "Other";
+    }
+}
+
+std::string DescribeObject(const WDBParameterObject& object) {
+    const DBRoot* root = object.root;
+    if (!root) return {};
+    char text[64];
+    if (root->type == 6) {
+        const u16 sub = root->subType;
+        switch (sub) {
+            case AITypes::TT_PLAYER: return "Jackie start";
+            case AITypes::TT_GRONTAR: return "Grontar";
+            case AITypes::TT_PAUL: return "Paul";
+            case AITypes::TT_OSCAR: return "Oscar";
+            case AITypes::TT_DANTE: return "Dante";
+            case AITypes::TT_BUTCH: return "Butch";
+            case AITypes::TT_OSCAR_HENCHMAN: return "Oscar henchman";
+            case AITypes::TT_GENERATOR: return "Generator";
+            case AITypes::TT_ENEMYGENERATOR: return "Enemy generator";
+            case AITypes::TT_THROWGENERATOR: return "Throw generator";
+            case AITypes::TT_DOOR: return "Door";
+            case AITypes::TT_TELEPORTER: return "Teleporter";
+            case AITypes::TT_TRAPDOOR: return "Trapdoor";
+            case AITypes::TT_PLATFORM: return "Platform";
+            case AITypes::TT_LAUNCHER: return "Launcher";
+            case AITypes::TT_CONVEYOR: return "Conveyor";
+            case AITypes::TT_EXPLOSIVE:
+            case AITypes::TT_EXPLOSIVE_OBJ: return "Explosive";
+            case AITypes::TT_DESTRUCTIBLE:
+            case AITypes::TT_DESTRUCTIBLE_DP: return "Destructible";
+            case AITypes::TT_CRUSHER: return "Crusher";
+            case AITypes::TT_PUSHABLE: return "Pushable";
+            case AITypes::TT_PENDULUM: return "Pendulum";
+            case AITypes::TT_TABLE: return "Table";
+            case AITypes::TT_TRIGGERTHING: return "Trigger";
+            case AITypes::TT_COLLECTIBLE:
+            case AITypes::TT_COLLECTIBLE_OBJ: return "Collectible";
+            case AITypes::TT_BOSS: return "Boss";
+            default: break;
+        }
+        if (sub >= AITypes::TT_THUG1 && sub <= AITypes::TT_THUG8) {
+            std::snprintf(text, sizeof(text), "Thug %u", static_cast<unsigned>(sub));
+            return text;
+        }
+        if (sub >= AITypes::TT_HUMANOID_FIRST && sub <= AITypes::TT_HUMANOID_LAST) {
+            std::snprintf(text, sizeof(text), "Enemy %u", static_cast<unsigned>(sub));
+            return text;
+        }
+        if (sub >= AITypes::TT_OBSTACLE_FIRST && sub <= AITypes::TT_OBSTACLE_LAST) {
+            std::snprintf(text, sizeof(text), "Object %u", static_cast<unsigned>(sub));
+            return text;
+        }
+        std::snprintf(text, sizeof(text), "Thing %u", static_cast<unsigned>(sub));
+        return text;
+    }
+    if (IsKind(object, "volume") && root->subType == 300) return "Fight zone";
+    if (IsKind(object, "point") && root->type == 110) return "Cutscene point";
+    std::snprintf(text, sizeof(text), "%s %u/%u", object.kind, static_cast<unsigned>(root->type),
+                  static_cast<unsigned>(root->subType));
+    return text;
+}
+
+// ---- editing -----------------------------------------------------------------------
+
+void BeginEdit(const WDBParameterObject& object) {
+    if (object.root) PushUndo(object, false);
+}
+
+void Remember(const WDBParameterObject& object) {
+    if (!object.root) return;
+    g_remembered.kind = object.kind;
+    g_remembered.name = object.root->GetName();
+    g_remembered.ordinal = object.ordinal;
+    g_remembered.created = false;
+    g_remembered.before = ReadValues(object);
+    g_rememberedValid = true;
+}
+
+void CommitRemembered() {
+    if (!g_rememberedValid) return;
+    g_undo.push_back(g_remembered);
+    if (g_undo.size() > 256) g_undo.erase(g_undo.begin());
+    g_rememberedValid = false;
+}
+
+void MoveObject(const WDBParameterObject& object, const LVector& newPos) {
+    if (!object.root) return;
+    DBRoot* root = object.root;
+    const LVector oldPos = root->pos;
+    if (oldPos.x == newPos.x && oldPos.y == newPos.y && oldPos.z == newPos.z) return;
+    root->pos = newPos;
+    if (IsVolumeLike(object)) {
+        DBVolume* volume = static_cast<DBVolume*>(root);
+        const s32 dx = newPos.x - oldPos.x;
+        const s32 dy = newPos.y - oldPos.y;
+        const s32 dz = newPos.z - oldPos.z;
+        volume->bboxMin.x += dx; volume->bboxMin.y += dy; volume->bboxMin.z += dz;
+        volume->bboxMax.x += dx; volume->bboxMax.y += dy; volume->bboxMax.z += dz;
+    }
+    SyncLiveThing(object, oldPos);
+}
+
+void DeleteObject(const WDBParameterObject& object) {
+    if (!CanDelete(object) || IsDeleted(object)) return;
+    PushUndo(object, false);
+    object.root->type = kDeletedMarker;
+    object.root->subType = kDeletedMarker;
+}
+
+bool DuplicateObject(const WDBParameterObject& object, const LVector& newPos, WDBParameterObject& outCreated) {
+    if (!CanDuplicate(object) || !g_database) return false;
+    const DBRoot* source = object.root;
+
+    // Unique name: <source>_eN.
+    std::string base = source->GetName() ? source->GetName() : "obj";
+    if (const size_t cut = base.rfind("_e"); cut != std::string::npos && cut + 2 < base.size()
+        && base.find_first_not_of("0123456789", cut + 2) == std::string::npos) {
+        base.resize(cut);
+    }
+    const std::vector<WDBParameterObject> live = CollectLiveObjects();
+    std::string name;
+    for (u32 n = 1; n < 10000; ++n) {
+        name = base + "_e" + std::to_string(n);
+        bool taken = false;
+        for (const WDBParameterObject& other : live) {
+            if (std::strcmp(other.root->GetName(), name.c_str()) == 0) {
+                taken = true;
+                break;
+            }
+        }
+        if (!taken) break;
+    }
+
+    DBRoot* copy = nullptr;
+    if (IsKind(object, "point")) copy = new DBPoint();
+    else if (IsKind(object, "sphere")) {
+        DBSphere* sphere = new DBSphere();
+        sphere->radius = static_cast<const DBSphere*>(source)->radius;
+        copy = sphere;
+    }
+    else if (IsKind(object, "volume")) {
+        DBVolume* volume = new DBVolume();
+        const DBVolume* from = static_cast<const DBVolume*>(source);
+        volume->bboxMin = from->bboxMin;
+        volume->bboxMax = from->bboxMax;
+        volume->scriptAxis = from->scriptAxis;
+        copy = volume;
+    }
+    else if (IsKind(object, "mesh")) {
+        DBMesh* mesh = new DBMesh();
+        const DBMesh* from = static_cast<const DBMesh*>(source);
+        if (from->fileName) mesh->SetFileName(from->fileName, static_cast<u32>(std::strlen(from->fileName)));
+        copy = mesh;
+    }
+    else {
+        DBLine* line = new DBLine();
+        for (const DBLineVertex* v = static_cast<const DBLineVertex*>(static_cast<const DBLine*>(source)->vertices.head);
+             v; v = static_cast<const DBLineVertex*>(v->next)) {
+            line->AddVertex(v->x, v->y, v->z);
+            ++line->vertexCount;
+        }
+        copy = line;
+    }
+
+    copy->SetName(name.c_str(), 1);
+    copy->type = source->type;
+    copy->subType = source->subType;
+    copy->pos = source->pos;
+    copy->field40 = source->field40;
+    copy->field44 = source->field44;
+    copy->field48 = source->field48;
+    if (source->attribCount) {
+        copy->AllocatePermanentAttributeArray(source->attribCount);
+        for (u32 i = 0; i < source->attribCount; ++i) {
+            const DBAttrib& attrib = source->attribs[i];
+            if (attrib.type == 0) copy->AddPermanentAttribString(i, attrib.id, attrib.strValue ? attrib.strValue : "");
+            else copy->AddPermanentAttribNumber(i, attrib.id, attrib.value);
+        }
+    }
+
+    if (!g_database->AppendEditorObject(object.kind, copy)) {
+        delete copy;
+        return false;
+    }
+
+    WDBParameterObject created;
+    if (!FindLiveObject(object.kind, name, 0, created)) return false;
+    // Place without moving a runtime thing (the copy has none until Apply).
+    const LVector oldPos = created.root->pos;
+    created.root->pos = newPos;
+    if (IsKind(created, "volume")) {
+        DBVolume* volume = static_cast<DBVolume*>(created.root);
+        const s32 dx = newPos.x - oldPos.x, dy = newPos.y - oldPos.y, dz = newPos.z - oldPos.z;
+        volume->bboxMin.x += dx; volume->bboxMin.y += dy; volume->bboxMin.z += dz;
+        volume->bboxMax.x += dx; volume->bboxMax.y += dy; volume->bboxMax.z += dz;
+    }
+    PushUndo(created, true);
+    outCreated = created;
+    return true;
 }
 
 void SetAttributeString(DBRoot* root, u32 attribIndex, const char* value) {
@@ -159,20 +563,22 @@ void SetAttributeString(DBRoot* root, u32 attribIndex, const char* value) {
 }
 
 bool RevertObject(const WDBParameterObject& object) {
-    const auto it = g_capture.objects.find(Identity(object));
-    if (it == g_capture.objects.end() || !object.root) return false;
+    if (!object.root) return false;
+    const OriginalObject* original = FindOriginal(object);
+    if (!original) {
+        // An added object: removing it is the original state.
+        PushUndo(object, false);
+        object.root->type = kDeletedMarker;
+        object.root->subType = kDeletedMarker;
+        return true;
+    }
 
-    const OriginalObject& original = it->second;
+    PushUndo(object, false);
+    const LVector oldPos = object.root->pos;
+    WriteValues(object, original->values);
     DBRoot* root = object.root;
-    root->type = original.type;
-    root->subType = original.subType;
-    root->pos = original.pos;
-    root->field40 = original.field40;
-    root->field44 = original.field44;
-    root->field48 = original.field48;
-
-    for (u32 i = 0; i < root->attribCount && i < original.attributes.size(); ++i) {
-        const OriginalAttribute& saved = original.attributes[i];
+    for (u32 i = 0; i < root->attribCount && i < original->attributes.size(); ++i) {
+        const OriginalAttribute& saved = original->attributes[i];
         DBAttrib& attrib = root->attribs[i];
         if (attrib.id != saved.id) continue;
         if (saved.type == 0) {
@@ -187,17 +593,46 @@ bool RevertObject(const WDBParameterObject& object) {
             attrib.value = saved.value;
         }
     }
-
-    if (IsKind(object, "sphere")) {
-        static_cast<DBSphere*>(root)->radius = original.radius;
-    }
-    else if (IsKind(object, "volume") || IsKind(object, "block")) {
-        DBVolume* volume = static_cast<DBVolume*>(root);
-        volume->bboxMin = original.boundsMin;
-        volume->bboxMax = original.boundsMax;
-    }
+    SyncLiveThing(object, oldPos);
     return true;
 }
+
+bool CanUndo() {
+    return !g_undo.empty() && CaptureMatchesWorld();
+}
+
+bool Undo() {
+    while (!g_undo.empty()) {
+        UndoStep step = std::move(g_undo.back());
+        g_undo.pop_back();
+        WDBParameterObject object;
+        if (!FindLiveObject(step.kind, step.name, step.ordinal, object)) continue;
+        if (step.created) {
+            object.root->type = kDeletedMarker;
+            object.root->subType = kDeletedMarker;
+            return true;
+        }
+        const LVector oldPos = object.root->pos;
+        WriteValues(object, step.before);
+        SyncLiveThing(object, oldPos);
+        return true;
+    }
+    return false;
+}
+
+Thing* FindLiveThing(const WDBParameterObject& object) {
+    if (!g_ai || !object.root || object.root->type != 6) return nullptr;
+    const u32 crc = object.root->GetNameCRC();
+    s64 best = INT64_MAX;
+    Thing* found = nullptr;
+    if (Thing* t = FindThingIn(g_ai->humanoidList, crc, object.root->pos, best)) found = t;
+    if (Thing* t = FindThingIn(g_ai->moveList, crc, object.root->pos, best)) found = t;
+    if (Thing* t = FindThingIn(g_ai->pickupList, crc, object.root->pos, best)) found = t;
+    if (Thing* t = FindThingIn(g_ai->inactivePickupList, crc, object.root->pos, best)) found = t;
+    return found;
+}
+
+// ---- saving ----------------------------------------------------------------------
 
 bool IsValidModName(const std::string& modName) {
     if (modName.empty() || modName.size() > 48) return false;
@@ -228,16 +663,19 @@ bool SaveMod(const std::string& modName, std::string& outPath, u32& outCount, st
         return false;
     }
 
-    std::vector<std::string> changed;
+    std::vector<std::string> records;
     for (const WDBParameterObject& object : CollectLiveObjects()) {
-        if (IsChanged(object)) changed.push_back(SerializeWDBParameterObject(object));
+        if (!IsChanged(object)) continue;
+        if (IsAdded(object)) records.push_back(AddedRecord(object));
+        else if (IsDeleted(object)) records.push_back(DeletedRecord(object));
+        else records.push_back(SerializeWDBParameterObject(object));
     }
 
     const std::filesystem::path path = BuildModFilePath(modName);
     outPath = path.generic_string();
     std::error_code ec;
 
-    if (changed.empty()) {
+    if (records.empty()) {
         std::filesystem::remove(path, ec);
 #ifdef MOD_LOADER
         ModLoader::Instance().Reload();
@@ -265,9 +703,9 @@ bool SaveMod(const std::string& modName, std::string& outPath, u32& outCount, st
             << "  \"sourceFingerprint\": \"" << fingerprintText << "\",\n"
             << "  \"editor\": \"3EChan Level Editor\",\n"
             << "  \"objects\": [\n";
-        for (size_t i = 0; i < changed.size(); ++i) {
-            out << "    " << changed[i];
-            if (i + 1 < changed.size()) out << ',';
+        for (size_t i = 0; i < records.size(); ++i) {
+            out << "    " << records[i];
+            if (i + 1 < records.size()) out << ',';
             out << '\n';
         }
         out << "  ]\n}\n";
@@ -289,7 +727,7 @@ bool SaveMod(const std::string& modName, std::string& outPath, u32& outCount, st
 #ifdef MOD_LOADER
     ModLoader::Instance().Reload();
 #endif
-    outCount = static_cast<u32>(changed.size());
+    outCount = static_cast<u32>(records.size());
     LOG("[3EChanLevelEditor] Saved %u changed object(s) to %s", outCount, outPath.c_str());
     return true;
 }
@@ -305,6 +743,81 @@ bool ReloadCurrentPetal() {
     g_game->SetState(GameState::QueueLevelPetalLoad);
     LOG("[3EChanLevelEditor] Queued reload of level %d petal %u", g_capture.levelID, g_capture.petalIndex);
     return true;
+}
+
+// ---- editor mode -------------------------------------------------------------------
+
+void SetEditorOpen(bool open) {
+    g_editorOpen = open;
+    if (!open) g_camera.valid = false;
+}
+
+bool IsEditorOpen() {
+    return g_editorOpen;
+}
+
+bool IsEditorModeActive() {
+    return g_editorOpen && DebugUI::IsEnabled() && g_game && g_game->GetState() == GameState::Play
+        && CaptureMatchesWorld() && g_display && g_display->GetCamera();
+}
+
+EditorCamera& GetEditorCamera() {
+    return g_camera;
+}
+
+void GetCameraForward(f32& fx, f32& fy, f32& fz) {
+    const f32 cp = std::cos(g_camera.pitch);
+    fx = cp * std::sin(g_camera.yaw);
+    fy = g_camera.upSign * std::sin(g_camera.pitch);
+    fz = cp * std::cos(g_camera.yaw);
+}
+
+void FocusCameraOn(const LVector& point) {
+    f32 fx, fy, fz;
+    GetCameraForward(fx, fy, fz);
+    constexpr f32 distance = 1500.0f;
+    g_camera.x = static_cast<f32>(point.x) - fx * distance;
+    g_camera.y = static_cast<f32>(point.y) - fy * distance;
+    g_camera.z = static_cast<f32>(point.z) - fz * distance;
+}
+
+LVector GetPlacementPoint() {
+    f32 fx, fy, fz;
+    GetCameraForward(fx, fy, fz);
+    constexpr f32 distance = 1200.0f;
+    return { static_cast<s32>(g_camera.x + fx * distance), static_cast<s32>(g_camera.y + fy * distance),
+             static_cast<s32>(g_camera.z + fz * distance) };
+}
+
+void UpdateEditorFrame() {
+    Camera* camera = g_display ? g_display->GetCamera() : nullptr;
+    if (!camera) return;
+
+    if (!g_camera.valid) {
+        // Start from the current game view.
+        const LVector& eye = camera->GetPosition();
+        const LVector& target = camera->GetTargetPos();
+        g_camera.x = static_cast<f32>(eye.x);
+        g_camera.y = static_cast<f32>(eye.y);
+        g_camera.z = static_cast<f32>(eye.z);
+        if (Player::s_player) {
+            g_camera.upSign = (eye.y < Player::s_player->pos.y) ? -1.0f : 1.0f;
+        }
+        const f32 dx = static_cast<f32>(target.x - eye.x);
+        const f32 dy = static_cast<f32>(target.y - eye.y);
+        const f32 dz = static_cast<f32>(target.z - eye.z);
+        g_camera.yaw = std::atan2(dx, dz);
+        g_camera.pitch = std::atan2(g_camera.upSign * dy, std::sqrt(dx * dx + dz * dz));
+        g_camera.valid = true;
+    }
+
+    f32 fx, fy, fz;
+    GetCameraForward(fx, fy, fz);
+    const LVector eye = { static_cast<s32>(g_camera.x), static_cast<s32>(g_camera.y), static_cast<s32>(g_camera.z) };
+    const LVector target = { static_cast<s32>(g_camera.x + fx * 1024.0f), static_cast<s32>(g_camera.y + fy * 1024.0f),
+                             static_cast<s32>(g_camera.z + fz * 1024.0f) };
+    camera->ThreeChanApplyExternalPose(eye, target, camera->GetCurFOV(), true);
+    camera->Update();
 }
 
 }

@@ -169,6 +169,10 @@ public:
     // Analyze mesh resource attributes
     void AnalyzeMesh(DBRoot* root);
 
+    // PC (3EChan level editor): append an object created from mod parameters.
+    // kind is "point", "sphere", "volume", "mesh" or "line"; takes ownership.
+    bool AppendEditorObject(const char* kind, DBRoot* node);
+
 private:
     ccList pointList;
     ccList lineList;

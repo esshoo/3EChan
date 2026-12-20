@@ -69,17 +69,32 @@ edited through the typed parameter JSON when available.
 
 ## 3EChan Level Editor
 
-Open the DebugUI, then **3EChan > Level Editor**:
+Press **Ctrl+M** for the DebugUI, open **Windows > 3EChan > Level Editor**,
+load a level and press **Open visual editor**. Gameplay freezes and the view
+becomes an editor camera:
 
-1. Start a game, pick a level part and press **Load for editing**.
-2. Find an object in the list (filter by kind or name, or sort by distance to
-   Jackie), select it and change its position, fields, type, attributes,
-   radius or bounds. **Move to Jackie** places the object where Jackie stands;
-   **Teleport Jackie here** goes to the object.
-3. Press **Save and reload level**. Only the changed objects are written to
-   `~mods/<mod name>/levels/levXX/parameters_petalNN.json`, with the
-   fingerprint of the original level, and the level reloads with the change.
+| Input | Action |
+|---|---|
+| Right mouse + move | look around |
+| W A S D / Q E, Shift | fly, faster |
+| Mouse wheel | camera speed |
+| Left click | select an object (colored icon) |
+| Drag the red / green / blue arrows | move along X / Y / Z |
+| Drag the yellow square | move on the ground plane |
+| Delete, Ctrl+D, Ctrl+Z | delete, duplicate, undo |
+| F | focus the selected object |
+| Ctrl+S, F5 | save, apply (save + reload the level) |
 
-The editor never modifies the game files. Saving with no changes removes the
-file for that level part, so the level is original again. Phase 1 edits
-objects that already exist in the level; adding new objects is not supported yet.
+Windows: **Objects** (every object of the level grouped by category, with
+search), **Properties** (position, rotation, type, attributes, zone bounds,
+revert), **Add object** (adds a copy of any enemy, generator, pickup, door or
+interactive object of the level in front of the camera).
+
+Changes are written to `~mods/<mod name>/levels/levXX/parameters_petalNN.json`
+with the fingerprint of the original level: changed objects in the exporter
+format, deleted objects as `"deleted": true` (kept in place with an unused
+type so other objects keep their ordinals), and new objects as
+`"added": true` with full data and `attributeOrder`. **Apply** saves and
+reloads the level so the game rebuilds its objects. The game files are never
+modified; saving with no changes removes the file for that level part.
+Geometry blocks and zone paths can be moved and edited but not deleted or added.

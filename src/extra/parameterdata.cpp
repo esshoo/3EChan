@@ -187,6 +187,7 @@ bool ExportWDBParameters(const u8* data, u32 size, const std::string& outputPath
 
 #ifdef MOD_LOADER
 #include "extra/jsondataloader.h"
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
@@ -238,6 +239,94 @@ static void ApplyAttributes(DBRoot* root, const JSONValue* attributes) {
     }
 }
 
+// 3EChan level editor: objects a mod may delete or add. Paths and blocks keep
+// their original structure (geometry blocks and zone paths are not editable).
+static bool IsEditorStructuralKind(const std::string& kind) {
+    return kind == "point" || kind == "sphere" || kind == "volume" || kind == "mesh" || kind == "line";
+}
+
+// Builds a new database object from a fully described "added" entry.
+static DBRoot* CreateAddedObject(const JSONValue& patch) {
+    const std::string kind = patch.GetString("kind");
+    const std::string name = patch.GetString("name");
+    if (!IsEditorStructuralKind(kind) || name.empty()) return nullptr;
+
+    DBRoot* root = nullptr;
+    if (kind == "point") root = new DBPoint();
+    else if (kind == "sphere") root = new DBSphere();
+    else if (kind == "volume") root = new DBVolume();
+    else if (kind == "mesh") root = new DBMesh();
+    else root = new DBLine();
+
+    root->SetName(name.c_str(), 1);
+    root->type = static_cast<u16>(patch.GetInt("type", 0));
+    root->subType = static_cast<u16>(patch.GetInt("subtype", 0));
+    LVector value;
+    if (ReadVec3(patch.FindMember("position"), value)) root->pos = value;
+    if (ReadVec3(patch.FindMember("fields"), value)) {
+        root->field40 = value.x;
+        root->field44 = value.y;
+        root->field48 = value.z;
+    }
+
+    // Attribute order matters to code that walks attributes by index, and the
+    // JSON object does not keep it, so the editor writes "attributeOrder".
+    const JSONValue* attributes = patch.FindMember("attributes");
+    if (attributes && attributes->IsObject() && !attributes->objectVal.empty()) {
+        std::vector<std::string> order;
+        if (const JSONValue* listed = patch.GetArray("attributeOrder")) {
+            for (const JSONValue& id : listed->arrayVal) {
+                if (!id.IsInt()) continue;
+                const std::string key = std::to_string(id.intVal);
+                if (attributes->FindMember(key.c_str())) order.push_back(key);
+            }
+        }
+        if (order.size() != attributes->objectVal.size()) {
+            order.clear();
+            for (const auto& entry : attributes->objectVal) order.push_back(entry.first);
+            std::sort(order.begin(), order.end(), [](const std::string& a, const std::string& b) {
+                return std::strtoul(a.c_str(), nullptr, 10) < std::strtoul(b.c_str(), nullptr, 10);
+            });
+        }
+        root->AllocatePermanentAttributeArray(static_cast<u32>(order.size()));
+        u32 index = 0;
+        for (const std::string& key : order) {
+            const JSONValue* attribute = attributes->FindMember(key.c_str());
+            const u32 id = static_cast<u32>(std::strtoul(key.c_str(), nullptr, 10));
+            if (attribute->IsString()) root->AddPermanentAttribString(index, id, attribute->stringVal.c_str());
+            else root->AddPermanentAttribNumber(index, id, attribute->IsInt() ? static_cast<u32>(attribute->intVal) : 0u);
+            ++index;
+        }
+    }
+
+    if (kind == "sphere") {
+        static_cast<DBSphere*>(root)->radius = patch.GetInt("radius", 0);
+    }
+    else if (kind == "volume") {
+        if (const JSONValue* bounds = patch.FindMember("bounds"); bounds && bounds->IsObject()) {
+            DBVolume* volume = static_cast<DBVolume*>(root);
+            ReadVec3(bounds->FindMember("min"), volume->bboxMin);
+            ReadVec3(bounds->FindMember("max"), volume->bboxMax);
+        }
+    }
+    else if (kind == "mesh") {
+        const std::string file = patch.GetString("file");
+        if (!file.empty()) static_cast<DBMesh*>(root)->SetFileName(file.c_str(), static_cast<u32>(file.size()));
+    }
+    else if (kind == "line") {
+        if (const JSONValue* vertices = patch.GetArray("vertices")) {
+            for (const JSONValue& item : vertices->arrayVal) {
+                LVector vertex;
+                if (!ReadVec3(&item, vertex)) continue;
+                DBLine* line = static_cast<DBLine*>(root);
+                line->AddVertex(vertex.x, vertex.y, vertex.z);
+                ++line->vertexCount;
+            }
+        }
+    }
+    return root;
+}
+
 bool ApplyWDBParameterOverrides(Database* database, const char* jsonPath) {
     if (!database || !jsonPath) return false;
     const JSONValue root = JSONDataLoader::LoadFromFile(jsonPath);
@@ -265,14 +354,30 @@ bool ApplyWDBParameterOverrides(Database* database, const char* jsonPath) {
         }
     }
     u32 applied = 0;
+    std::vector<const JSONValue*> addedPatches;
     for (const JSONValue& patch : objects->arrayVal) {
         if (!patch.IsObject()) continue;
+        if (patch.GetBool("added")) {
+            addedPatches.push_back(&patch);
+            continue;
+        }
         const std::string kind = patch.GetString("kind");
         const std::string name = patch.GetString("name");
         const s32 ordinalValue = patch.GetInt("ordinal", 0);
         if (ordinalValue < 0) continue;
         ParameterObjectRef ref = FindObject(database, kind, name, static_cast<u32>(ordinalValue));
         if (!ref.root) continue;
+
+        if (patch.GetBool("deleted")) {
+            // The object stays in its list so the ordinals of later objects are
+            // unchanged; an impossible type keeps every consumer from using it.
+            if (IsEditorStructuralKind(kind)) {
+                ref.root->type = 0xFFFF;
+                ref.root->subType = 0xFFFF;
+                ++applied;
+            }
+            continue;
+        }
 
         LVector value;
         if (ReadVec3(patch.FindMember("position"), value)
@@ -340,6 +445,21 @@ bool ApplyWDBParameterOverrides(Database* database, const char* jsonPath) {
                     point->pos = position;
                 point = static_cast<DBPoint*>(point->next);
             }
+        }
+        ++applied;
+    }
+    for (const JSONValue* patch : addedPatches) {
+        const std::string kind = patch->GetString("kind");
+        const std::string name = patch->GetString("name");
+        if (FindObject(database, kind, name, 0).root) {
+            LOG("[ModLoader] Skipping added object with an existing name: %s %s", kind.c_str(), name.c_str());
+            continue;
+        }
+        DBRoot* created = CreateAddedObject(*patch);
+        if (!created) continue;
+        if (!database->AppendEditorObject(kind.c_str(), created)) {
+            delete created;
+            continue;
         }
         ++applied;
     }

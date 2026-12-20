@@ -7,15 +7,22 @@
 #include <vector>
 
 class Database;
+class Thing;
 
-// 3EChan level editor (phase 1): edits the WDB objects of the loaded level
-// petal in memory and saves the difference as a drag-and-drop mod
-// (~mods/<mod>/levels/levXX/parameters_petalNN.json). The original game files
-// are never touched; the mod loader applies the file on the next petal load.
+// 3EChan visual level editor.
+//
+// The editor works on the live WDB database of the loaded level petal:
+// moving, editing, deleting (type/subtype 0xFFFF) and adding (appended
+// objects with unique names) all happen in memory, and Save writes the
+// difference from the original game data as a drag-and-drop mod at
+// ~mods/<mod>/levels/levXX/parameters_petalNN.json. Apply = save + reload the
+// petal so the game rebuilds its objects. Original game files are never touched.
 namespace ThreeChanLevelEditor {
 
+// ---- capture of the original level data -----------------------------------
+
 // Called by World right after a petal's WDB is scanned and before any mod
-// parameter override is applied, so the captured state is the original game data.
+// parameter override is applied, so the captured state is the original data.
 void OnPetalScanned(Database* database, s32 levelID, u32 petalIndex);
 
 bool HasCapture();
@@ -24,27 +31,92 @@ u32 CapturedPetalIndex();
 
 // Live objects of the current petal (pointers are valid for this frame only).
 std::vector<WDBParameterObject> CollectLiveObjects();
+bool FindLiveObject(const std::string& kind, const std::string& name, u32 ordinal, WDBParameterObject& out);
 
-// True when the object differs from the original game data.
-bool IsChanged(const WDBParameterObject& object);
+// ---- object state ----------------------------------------------------------
+
+bool IsAdded(const WDBParameterObject& object);
+bool IsDeleted(const WDBParameterObject& object);
+bool IsChanged(const WDBParameterObject& object); // modified, added or deleted
 u32 CountChanged();
 
-// Restores the editable values (type, subtype, position, fields, attributes,
-// radius, bounds) of one object to the original game data.
+bool CanDelete(const WDBParameterObject& object);
+bool CanDuplicate(const WDBParameterObject& object);
+
+// Category used for colors and the palette.
+enum class Category { Player, Enemy, Boss, Generator, Pickup, Door, Interactive, Zone, Point, Mesh, Other };
+Category GetCategory(const WDBParameterObject& object);
+const char* GetCategoryName(Category category);
+std::string DescribeObject(const WDBParameterObject& object); // e.g. "Thug 2", "Enemy generator"
+
+// ---- editing (every call records an undo step) ------------------------------
+
+// Records the current values of an object before a continuous edit (drag,
+// property field). Call once when the edit starts.
+void BeginEdit(const WDBParameterObject& object);
+
+// For property fields: Remember() stores the values while no field is active;
+// CommitRemembered() pushes them as one undo step on the first change.
+void Remember(const WDBParameterObject& object);
+void CommitRemembered();
+
+// Moves an object; volumes move their bounds with them, and the matching
+// runtime thing (if any) follows so the change is visible right away.
+void MoveObject(const WDBParameterObject& object, const LVector& newPos);
+
+void DeleteObject(const WDBParameterObject& object);
+
+// Creates a copy (unique name) at newPos. Returns false when not possible.
+bool DuplicateObject(const WDBParameterObject& object, const LVector& newPos, WDBParameterObject& outCreated);
+
+// Restores the original values (an added object is removed, a deleted one restored).
 bool RevertObject(const WDBParameterObject& object);
+
+bool Undo();
+bool CanUndo();
 
 // Replaces a string attribute value (the database owns attribute strings).
 void SetAttributeString(DBRoot* root, u32 attribIndex, const char* value);
+
+// Runtime thing built from this object, if it exists.
+Thing* FindLiveThing(const WDBParameterObject& object);
+
+// ---- saving ----------------------------------------------------------------
 
 bool IsValidModName(const std::string& modName);
 std::string BuildModFilePath(const std::string& modName);
 
 // Writes every changed object to the mod file and reloads the mod index.
-// Returns false and fills error on failure. When nothing is changed the
-// existing file for this petal (if any) is removed so the level is original again.
+// When nothing is changed the file for this petal is removed.
 bool SaveMod(const std::string& modName, std::string& outPath, u32& outCount, std::string& error);
 
 // Queues a reload of the captured level petal so saved changes take effect.
 bool ReloadCurrentPetal();
+
+// ---- editor mode -------------------------------------------------------------
+
+struct EditorCamera {
+    bool valid = false;
+    f32 x = 0.0f, y = 0.0f, z = 0.0f; // eye in world units
+    f32 yaw = 0.0f;                   // radians, around the vertical axis
+    f32 pitch = 0.0f;                 // radians, + looks "up"
+    f32 speed = 1200.0f;              // world units per second
+    f32 upSign = -1.0f;               // world Y direction that is "up" on screen
+};
+
+void SetEditorOpen(bool open);
+bool IsEditorOpen();
+
+// True while the editor owns the game: open, DebugUI visible, level in Play.
+// The game loop then freezes gameplay and only renders.
+bool IsEditorModeActive();
+
+EditorCamera& GetEditorCamera();
+void GetCameraForward(f32& fx, f32& fy, f32& fz);
+void FocusCameraOn(const LVector& point);
+LVector GetPlacementPoint(); // point in front of the camera for new objects
+
+// Called by the game loop each frame while the editor is active.
+void UpdateEditorFrame();
 
 }

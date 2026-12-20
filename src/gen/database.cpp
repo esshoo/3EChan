@@ -1,5 +1,6 @@
 #include "common.h"
 #include "gen/database.h"
+#include <cstring>
 
 // PSX global: gp+3460
 Database* g_database = nullptr;
@@ -743,6 +744,19 @@ DBPath* Database::FindPathByCRC(u32 crc) {
 ccList& Database::GetPointsList() {
     MARKFUNCTION(0x80039288);
     return pointList;
+}
+
+bool Database::AppendEditorObject(const char* kind, DBRoot* node) {
+    if (!kind || !node) return false;
+    ccList* list = nullptr;
+    if (std::strcmp(kind, "point") == 0) list = &pointList;
+    else if (std::strcmp(kind, "sphere") == 0) list = &sphereList;
+    else if (std::strcmp(kind, "volume") == 0) list = &volumeList;
+    else if (std::strcmp(kind, "mesh") == 0) list = &meshList;
+    else if (std::strcmp(kind, "line") == 0) list = &lineList;
+    if (!list) return false;
+    list->AddNodeTail(node);
+    return true;
 }
 
 // PSX: AnalyzeMesh__8DatabaseP6DBRoot (DATABASE.CPP:561)

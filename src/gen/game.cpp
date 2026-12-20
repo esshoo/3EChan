@@ -36,6 +36,7 @@
 #include "radmovie/movieplayer.h"
 #include "pc/inputaction.h"
 #include "pc/threechan_ui.h"
+#include "extra/threechan_leveleditor.h"
 #include "pc/tim.h"
 #include "p3d/input.h"
 #include "p3d/context.h"
@@ -1521,6 +1522,15 @@ bool Game::gsPrePlayState(Game* game) {
 
 bool Game::gsPlayState(Game* game) {
     MARKFUNCTION(0x80029C6C); // gsPlayState
+
+    // 3EChan level editor: gameplay is frozen while the editor owns the view;
+    // only the editor camera and the draw handlers run.
+    if (ThreeChanLevelEditor::IsEditorModeActive()) {
+        SyncPausedAnimationTicks();
+        ThreeChanLevelEditor::UpdateEditorFrame();
+        ProcessHandlerList(game->handlerSet2.handlerList);
+        return true;
+    }
 
     if (game->autosavePhase != 0) {
         const f32 dt = g_time ? g_time->GetDeltaTime() : (1.0f / 30.0f);

@@ -41,6 +41,7 @@
 #include "extra/shadowcsm.h"
 #include "snd/snddrct.h"
 #include "pc/threechan_ui.h"
+#include "pc/threechan_leveleditor_ui.h"
 #include "pc/imgui_localization.h"
 
 static bool sEnabled = false;
@@ -1582,6 +1583,8 @@ void DebugUI::Draw() {
     if (sShowThreeChan) {
         ThreeChanUI::Draw(&sShowThreeChan);
     }
+
+    ThreeChanLevelEditorUI::DrawEditor();
 
     if (sShowGame && g_game) {
         if (ImGui::Begin(ImGuiLocalization::Label("Game", "IM_GAME", "DBG_GameWindow").c_str(), &sShowGame)) {
