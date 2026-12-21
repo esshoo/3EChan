@@ -4191,12 +4191,19 @@ void World::DrawEverythingHandler(const LVector* playerPos) {
         s32 distSq;
         s32 zDepth;
     };
-    DrawEntry drawArray[kBlockManagerListCapacity];
+    // 3EChan level editor: the editor camera flies anywhere, so it draws every
+    // block of the level (all are in memory on PC), not just the ones the game
+    // streams around Jackie.
+    const bool drawWholeLevel = ThreeChanLevelEditor::IsEditorCameraActive();
+    static std::vector<DrawEntry> drawArray;
+    const u32 capacity = drawWholeLevel ? blockMgr.GetNumBlocks() : kBlockManagerListCapacity;
+    if (drawArray.size() < capacity) drawArray.resize(capacity);
     u32 count = 0;
 
-    const u32 loadedCount = blockMgr.GetAlreadyLoadedCount();
-    for (u32 i = 0; i < loadedCount && count < kBlockManagerListCapacity; i++) {
-        Block* block = blockMgr.GetBlockByBlockNumber(blockMgr.GetAlreadyLoadedBlockNum(i));
+    const u32 loadedCount = drawWholeLevel ? blockMgr.GetNumBlocks() : blockMgr.GetAlreadyLoadedCount();
+    for (u32 i = 0; i < loadedCount && count < capacity; i++) {
+        Block* block = drawWholeLevel ? blockMgr.GetBlock(i)
+                                      : blockMgr.GetBlockByBlockNumber(blockMgr.GetAlreadyLoadedBlockNum(i));
         if (!block || !block->primGeom) continue;
 
         s32 distSq, zDepth;
@@ -4248,7 +4255,7 @@ void World::DrawEverythingHandler(const LVector* playerPos) {
         for (u32 i = 0; i < count; i++) {
             DrawEntry& entry = drawArray[i];
             const u16 bn = entry.block->blockNum;
-            if (!blockMgr.InDrawList(bn)) {
+            if (!drawWholeLevel && !blockMgr.InDrawList(bn)) {
                 continue;
             }
 
@@ -4302,7 +4309,7 @@ void World::DrawEverythingHandler(const LVector* playerPos) {
         p3d::context->SetCullMode(PDDI_CULL_NONE);
 
         // PSX: only draw entities + geometry if block is in draw list
-        if (blockMgr.InDrawList(bn)) {
+        if (drawWholeLevel || blockMgr.InDrawList(bn)) {
             const Mat4 blockBaseWorld = passBaseWorld;
 
             // PSX: DrawLoop for each entity list
@@ -4367,7 +4374,7 @@ void World::DrawEverythingHandler(const LVector* playerPos) {
         p3d::context->SetBlendMode(PDDI_BLEND_NONE);
         p3d::context->SetCullMode(PDDI_CULL_NONE);
 
-        if (!blockMgr.InDrawList(bn)) {
+        if (!drawWholeLevel && !blockMgr.InDrawList(bn)) {
             continue;
         }
 
