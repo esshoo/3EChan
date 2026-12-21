@@ -286,6 +286,9 @@ bool CloneRoot(const char* kind, const DBRoot* source, const LVector& newPos, WD
 // ---- capture ------------------------------------------------------------------
 
 void OnPetalScanned(Database* database, s32 levelID, u32 petalIndex) {
+    // A different level part has its own coordinates: start the editor camera
+    // again from the game view there.
+    if (g_capture.levelID != levelID || g_capture.petalIndex != petalIndex) g_camera.valid = false;
     g_capture = {};
     g_undo.clear();
     g_rememberedValid = false;
@@ -1201,7 +1204,7 @@ bool BuildSampleLevel(std::string& message) {
         return false;
     }
     // Centre: Jackie's start point in this level part, else where Jackie is.
-    LVector centre = Player::s_player ? Player::s_player->pos : LVector{};
+    LVector centre = GetJackiePosition();
     bool haveCentre = Player::s_player != nullptr;
     std::vector<WDBParameterObject> pickups;
     for (const WDBParameterObject& object : CollectLiveObjects()) {
@@ -1423,6 +1426,18 @@ bool CaptureIsStale() {
     // PSX did); only a part reload keeps it. Fewer live objects than captured
     // means the editor has nothing to edit until the part is reloaded.
     return CollectWDBParameterObjects(g_database).size() < g_capture.objects.size();
+}
+
+
+LVector GetJackiePosition() {
+    Player* player = Player::s_player;
+    if (!player) return {};
+    // Where Jackie is drawn, which is the space level objects are placed in.
+    if (player->model) {
+        const Model* m = static_cast<const Model*>(player->model);
+        if (m->posX != 0 || m->posY != 0 || m->posZ != 0) return { m->posX, m->posY, m->posZ };
+    }
+    return player->pos;
 }
 
 }

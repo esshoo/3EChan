@@ -195,6 +195,9 @@ void RespawnLive(const WDBParameterObject& object);
 // running (for example right after entering a level); reload to fix it.
 bool CaptureIsStale();
 
+// Jackie's position in level coordinates (where his model is drawn).
+LVector GetJackiePosition();
+
 // New empty level: removes every enemy, boss, generator and pickup of the
 // loaded level part (the map, Jackie, doors and zones stay) and saves it as
 // its own mod, ready to be filled from the add bar.

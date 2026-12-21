@@ -609,21 +609,22 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
 LVector PlacementPoint() {
     const LE::EditorCamera& cam = LE::GetEditorCamera();
     LVector point = LE::GetPlacementPoint();
-    if (Player* player = Player::s_player) {
+    if (Player::s_player) {
+        const LVector jackie = LE::GetJackiePosition();
         f32 fx, fy, fz;
         LE::GetCameraForward(fx, fy, fz);
-        const f32 floorY = static_cast<f32>(player->pos.y);
+        const f32 floorY = static_cast<f32>(jackie.y);
         if (cam.valid && !LE::IsPlayMode() && std::fabs(fy) > 0.05f) {
             const f32 t = (floorY - cam.y) / fy;
             if (t > 100.0f && t < 12000.0f) {
                 point = { static_cast<s32>(cam.x + fx * t), static_cast<s32>(floorY), static_cast<s32>(cam.z + fz * t) };
             }
-            else point.y = player->pos.y;
+            else point.y = jackie.y;
         }
         else if (LE::IsPlayMode() || !cam.valid) {
-            point = { player->pos.x + 300, player->pos.y, player->pos.z };
+            point = { jackie.x + 300, jackie.y, jackie.z };
         }
-        else point.y = player->pos.y;
+        else point.y = jackie.y;
     }
     point.x = Snap(point.x);
     point.z = Snap(point.z);
@@ -1024,13 +1025,16 @@ void DrawProperties(const std::vector<WDBParameterObject>& objects) {
         LE::RevertObject(object);
         MarkChanged();
     }
-    if (Player* player = Player::s_player) {
+    if (Player::s_player) {
         ImGui::SameLine();
         if (ImGui::Button(Label("Move to Jackie", "3E_LE_TOJACKIE", "3E_LE_ToJackie").c_str())) {
             LE::BeginEdit(object);
-            LE::MoveObject(object, player->pos);
+            LE::MoveObject(object, LE::GetJackiePosition());
             MarkChanged();
+            g_respawnPending = true;
         }
+        const LVector jackie = LE::GetJackiePosition();
+        ImGui::TextDisabled("Jackie: %d %d %d", jackie.x, jackie.y, jackie.z);
     }
     if (g_respawnPending && !ImGui::IsAnyItemActive()) {
         g_respawnPending = false;
