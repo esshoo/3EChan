@@ -38,6 +38,7 @@
 #include "ai/platform.h"
 #include "ai/teleporter.h"
 #include "ai/trigger.h"
+#include "extra/threechan_leveleditor.h"
 #include "ai/conveyor.h"
 #include "ai/slippery.h"
 #include "ai/explosive.h"
@@ -775,6 +776,23 @@ void AI::MoveThings() {
     // 1. Drain thingList (death staging) - delete completed deaths
     while (ccMinNode* n = thingList.RemHead()) {
         delete static_cast<Thing*>(n);
+    }
+
+    // 3EChan level editor view mode: the level is shown, not played. Nothing
+    // thinks or moves; things the editor removed still leave right away.
+    if (ThreeChanLevelEditor::IsSimulationFrozen()) {
+        ccList* lists[] = { &moveList, &humanoidList, &pickupList, &inactivePickupList };
+        for (ccList* list : lists) {
+            for (ccMinNode* n = list->head; n;) {
+                ccMinNode* next = n->next;
+                if ((static_cast<Thing*>(n)->flags & TF_DEAD) && static_cast<Thing*>(n) != Player::s_player) {
+                    list->RemNode(n);
+                    thingList.AddNodeTail(n);
+                }
+                n = next;
+            }
+        }
+        return;
     }
 
     if (g_game) {

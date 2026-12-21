@@ -203,6 +203,52 @@ LVector GetJackiePosition();
 // its own mod, ready to be filled from the add bar.
 bool BuildEmptyLevel(const std::string& modName, std::string& message);
 
+// ---- view mode -----------------------------------------------------------------
+// While the editor camera is active and freeze is on, the level is only shown:
+// nobody moves, fights or spawns (AI::MoveThings only removes deleted things).
+void SetFreeze(bool freeze);
+bool IsFreezeEnabled();
+bool IsSimulationFrozen();
+
+// ---- scenario --------------------------------------------------------------------
+// How objects of the level are tied together, read from attributes that name
+// other objects (the same attributes the game reads).
+enum class LinkKind {
+    Zone,           // character -> the fight zone it stays in (its boundaries)
+    DoorUnlock,     // door -> zone: the door opens when every enemy of the zone is beaten
+    DoorTarget,     // door -> where it leads
+    TriggerTarget,  // trigger -> what it switches
+    GeneratorZone,  // enemy generator -> zone it fills
+    GeneratorSpawn, // enemy generator -> point enemies come from
+    Teleport,       // teleporter / exit -> destination point
+    SubZone,        // part of a zone -> the zone
+    Other,          // any other attribute naming an object
+};
+struct ScenarioLink {
+    int from = -1;    // object holding the attribute (index into the list given)
+    int to = -1;      // object it names
+    LinkKind kind = LinkKind::Other;
+    u32 attribId = 0;
+    bool implicit = false; // character in a zone by position, without an attribute
+};
+std::vector<ScenarioLink> BuildScenarioLinks(const std::vector<WDBParameterObject>& objects);
+bool IsCharacter(const WDBParameterObject& object);
+// Centre of an object: the zone box centre for zones, the live model for things.
+LVector GetObjectCentre(const WDBParameterObject& object);
+// Enemy type an enemy generator makes (0 when none).
+u32 GetGeneratedType(const WDBParameterObject& object);
+
+// ---- rotate / resize -------------------------------------------------------------
+// Facing (yaw) in game units (65536 = full turn). The running model turns too.
+s32 GetYaw(const WDBParameterObject& object);
+void SetYaw(const WDBParameterObject& object, s32 yaw);
+// Zones / blocks (box size) and spheres (radius) can change size; models keep
+// the size the game gives them.
+bool CanResize(const WDBParameterObject& object);
+// Half sizes of the box (or radius in x for spheres), around the centre.
+bool GetHalfSize(const WDBParameterObject& object, LVector& outHalf);
+void SetHalfSize(const WDBParameterObject& object, const LVector& half);
+
 // Restores the loaded level part to the original game: drops unsaved edits,
 // deletes this part's file from the mod, reloads.
 // wholeMod: removes every level part of the mod, not only this one.

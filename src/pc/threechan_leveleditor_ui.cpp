@@ -93,8 +93,21 @@ bool g_snap = true;
 int g_snapSize = 32;
 bool g_categoryVisible[11] = { true, true, true, true, true, true, true, true, true, true, true };
 
-enum class DragMode { None, AxisX, AxisY, AxisZ, PlaneXZ, Look };
+enum class DragMode { None, AxisX, AxisY, AxisZ, PlaneXZ, Look, Rotate, ScaleX, ScaleY, ScaleZ, ScaleAll };
 DragMode g_drag = DragMode::None;
+enum class Tool { Move, Rotate, Scale };
+Tool g_tool = Tool::Move;
+s32 g_dragStartYaw = 0;
+f32 g_dragStartAngle = 0.0f;
+f32 g_rotateSign = 1.0f;
+LVector g_dragStartHalf = {};
+bool g_showLinks = true;     // scenario lines of the selected object
+bool g_showAllLinks = false; // every scenario line of the level
+bool g_showGhosts = true;    // characters that appear later, drawn as figures
+bool g_showScenario = true;  // scenario window
+bool g_openSavePopup = false;
+char g_saveAsName[49] = "MyLevel2";
+std::vector<LE::ScenarioLink> g_links; // this frame
 ImVec2 g_dragMouseStart;
 LVector g_dragStartPos = {};
 ImVec2 g_dragAxisScreen[3];
@@ -388,6 +401,24 @@ f32 Cross(const ImVec2& o, const ImVec2& a, const ImVec2& b) {
     return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
 }
 
+// Outline (convex hull) of the 8 projected corners, counter-clockwise.
+std::vector<ImVec2> ComputeHull(const ImVec2 pts[8]) {
+    std::vector<ImVec2> v(pts, pts + 8);
+    std::sort(v.begin(), v.end(), [](const ImVec2& a, const ImVec2& b) { return a.x < b.x || (a.x == b.x && a.y < b.y); });
+    std::vector<ImVec2> hull(16);
+    int k = 0;
+    for (int i = 0; i < 8; ++i) {
+        while (k >= 2 && Cross(hull[k - 2], hull[k - 1], v[i]) <= 0) --k;
+        hull[k++] = v[i];
+    }
+    for (int i = 6, t = k + 1; i >= 0; --i) {
+        while (k >= t && Cross(hull[k - 2], hull[k - 1], v[i]) <= 0) --k;
+        hull[k++] = v[i];
+    }
+    hull.resize(k > 0 ? k - 1 : 0);
+    return hull;
+}
+
 // Is p inside the outline (convex hull) of the 8 projected corners?
 bool InsideHull(const ImVec2 pts[8], const ImVec2& p) {
     std::vector<ImVec2> v(pts, pts + 8);
@@ -409,6 +440,169 @@ bool InsideHull(const ImVec2 pts[8], const ImVec2& p) {
     return true;
 }
 
+// ---------------------------------------------------------------- scenario
+
+const char* ObjectName(const std::vector<WDBParameterObject>& objects, int index) {
+    if (index < 0 || index >= static_cast<int>(objects.size()) || !objects[index].root) return "?";
+    const char* name = objects[index].root->GetName();
+    return name && name[0] ? name : "?";
+}
+
+std::string CharacterTypeName(u32 type) {
+    if (type >= 1 && type <= 28) return g_charNameTable[type];
+    return std::to_string(type);
+}
+
+ImU32 LinkColor(LE::LinkKind kind) {
+    switch (kind) {
+        case LE::LinkKind::Zone: return IM_COL32(255, 160, 40, 255);
+        case LE::LinkKind::DoorUnlock: return IM_COL32(60, 230, 90, 255);
+        case LE::LinkKind::DoorTarget: return IM_COL32(60, 220, 230, 255);
+        case LE::LinkKind::TriggerTarget: return IM_COL32(255, 235, 60, 255);
+        case LE::LinkKind::GeneratorZone: return IM_COL32(190, 110, 255, 255);
+        case LE::LinkKind::GeneratorSpawn: return IM_COL32(255, 90, 200, 255);
+        case LE::LinkKind::Teleport: return IM_COL32(90, 150, 255, 255);
+        case LE::LinkKind::SubZone: return IM_COL32(170, 170, 170, 255);
+        default: return IM_COL32(235, 235, 235, 255);
+    }
+}
+
+std::string LinkShort(LE::LinkKind kind) {
+    switch (kind) {
+        case LE::LinkKind::Zone: return Text("boundaries", "3E_LE_L_ZONE");
+        case LE::LinkKind::DoorUnlock: return Text("opens door when cleared", "3E_LE_L_DOOROPEN");
+        case LE::LinkKind::DoorTarget: return Text("leads to", "3E_LE_L_DOORTO");
+        case LE::LinkKind::TriggerTarget: return Text("switches", "3E_LE_L_TRIGGER");
+        case LE::LinkKind::GeneratorZone: return Text("sends enemies", "3E_LE_L_GENZONE");
+        case LE::LinkKind::GeneratorSpawn: return Text("enemies come from", "3E_LE_L_GENSPAWN");
+        case LE::LinkKind::Teleport: return Text("takes Jackie to", "3E_LE_L_TELEPORT");
+        case LE::LinkKind::SubZone: return Text("part of", "3E_LE_L_SUBZONE");
+        default: return Text("refers to", "3E_LE_L_OTHER");
+    }
+}
+
+std::string LinkSentence(const LE::ScenarioLink& link, const std::vector<WDBParameterObject>& objects) {
+    const char* a = ObjectName(objects, link.from);
+    const char* b = ObjectName(objects, link.to);
+    switch (link.kind) {
+        case LE::LinkKind::Zone:
+            return link.implicit ? Format("%s stands inside zone %s: these are its boundaries.", "3E_LE_S_ZONEPOS", a, b)
+                                 : Format("%s fights only inside zone %s: these are its boundaries.", "3E_LE_S_ZONE", a, b);
+        case LE::LinkKind::DoorUnlock:
+            return Format("Door %s opens when every enemy in zone %s is beaten.", "3E_LE_S_DOOROPEN", a, b);
+        case LE::LinkKind::DoorTarget: return Format("Door %s leads to %s.", "3E_LE_S_DOORTO", a, b);
+        case LE::LinkKind::TriggerTarget: return Format("Trigger %s switches %s.", "3E_LE_S_TRIGGER", a, b);
+        case LE::LinkKind::GeneratorZone: {
+            const u32 type = LE::GetGeneratedType(objects[link.from]);
+            return Format("Generator %s sends %s enemies into zone %s.", "3E_LE_S_GENZONE", a, CharacterTypeName(type).c_str(), b);
+        }
+        case LE::LinkKind::GeneratorSpawn: return Format("Generator %s brings its enemies in at %s.", "3E_LE_S_GENSPAWN", a, b);
+        case LE::LinkKind::Teleport: return Format("%s takes Jackie to %s.", "3E_LE_S_TELEPORT", a, b);
+        case LE::LinkKind::SubZone: return Format("%s is a part of zone %s.", "3E_LE_S_SUBZONE", a, b);
+        default: return Format("%s refers to %s (attribute %d).", "3E_LE_S_OTHER", a, b, static_cast<int>(link.attribId));
+    }
+}
+
+int SelectedIndex(const std::vector<WDBParameterObject>& objects) {
+    if (!g_hasSelection) return -1;
+    for (int i = 0; i < static_cast<int>(objects.size()); ++i) {
+        if (IsSelected(objects[i])) return i;
+    }
+    return -1;
+}
+
+// Zones that bound the selected object: a character's zone, a door's or a
+// generator's zone, or the selected zone itself.
+std::vector<int> BoundaryZones(int selected, const std::vector<WDBParameterObject>& objects) {
+    std::vector<int> zones;
+    if (selected < 0) return zones;
+    if (LE::GetCategory(objects[selected]) == LE::Category::Zone) zones.push_back(selected);
+    for (const LE::ScenarioLink& link : g_links) {
+        if (link.from != selected) continue;
+        if (link.kind == LE::LinkKind::Zone || link.kind == LE::LinkKind::DoorUnlock || link.kind == LE::LinkKind::GeneratorZone
+            || link.kind == LE::LinkKind::SubZone) {
+            zones.push_back(link.to);
+        }
+    }
+    return zones;
+}
+
+LVector Forward(s32 yaw, f32 length) {
+    const f32 a = static_cast<f32>(yaw & 0xFFFF) * (6.2831853f / 65536.0f);
+    return { static_cast<s32>(std::sin(a) * length), 0, static_cast<s32>(std::cos(a) * length) };
+}
+
+// Character that is not in the level yet (it appears later, from a generator
+// or when Jackie gets near): drawn as a figure where it will stand.
+void DrawGhost(ImDrawList* draw, const LVector& feet, s32 yaw, ImU32 color, bool strong) {
+    const f32 up = LE::GetEditorCamera().upSign;
+    const f32 h = 720.0f;
+    const f32 a = static_cast<f32>(yaw & 0xFFFF) * (6.2831853f / 65536.0f);
+    const f32 fx = std::sin(a), fz = std::cos(a);
+    const f32 rx = std::cos(a), rz = -std::sin(a);
+    auto at = [&](f32 side, f32 height, f32 ahead) {
+        return Offset(feet, rx * side + fx * ahead, up * height, rz * side + fz * ahead);
+    };
+    const LVector pts[] = {
+        at(-70, 0, 0), at(70, 0, 0),         // 0 1 feet
+        at(0, h * 0.5f, 0),                  // 2 hip
+        at(0, h * 0.82f, 0),                 // 3 neck
+        at(-130, h * 0.8f, 0), at(130, h * 0.8f, 0), // 4 5 shoulders
+        at(-160, h * 0.5f, 40), at(160, h * 0.5f, 40), // 6 7 hands
+        at(0, h * 0.93f, 0),                 // 8 head
+        at(0, h * 0.93f, 110),               // 9 nose (facing)
+    };
+    ImVec2 sp[10];
+    for (int i = 0; i < 10; ++i) {
+        if (!Project(pts[i], sp[i])) return;
+    }
+    const ImU32 col = strong ? color : ((color & 0x00FFFFFFu) | 0xB4000000u);
+    const f32 w = strong ? 3.0f : 2.0f;
+    draw->AddLine(sp[0], sp[2], col, w);
+    draw->AddLine(sp[1], sp[2], col, w);
+    draw->AddLine(sp[2], sp[3], col, w);
+    draw->AddLine(sp[4], sp[5], col, w);
+    draw->AddLine(sp[4], sp[6], col, w);
+    draw->AddLine(sp[5], sp[7], col, w);
+    const f32 headRadius = std::max(3.0f, Length(ImVec2(sp[8].x - sp[3].x, sp[8].y - sp[3].y)) * 0.9f);
+    draw->AddCircle(sp[8], headRadius, col, 16, w);
+    draw->AddLine(sp[8], sp[9], col, w);
+}
+
+void DrawArrow(ImDrawList* draw, const ImVec2& a, const ImVec2& b, ImU32 color, f32 thickness) {
+    draw->AddLine(a, b, color, thickness);
+    const ImVec2 d(b.x - a.x, b.y - a.y);
+    const f32 len = Length(d);
+    if (len < 12.0f) return;
+    const ImVec2 u(d.x / len, d.y / len);
+    const f32 s = 6.0f + thickness * 2.0f;
+    draw->AddTriangleFilled(b, ImVec2(b.x - u.x * s - u.y * s * 0.6f, b.y - u.y * s + u.x * s * 0.6f),
+                            ImVec2(b.x - u.x * s + u.y * s * 0.6f, b.y - u.y * s - u.x * s * 0.6f), color);
+}
+
+void DrawLinks(ImDrawList* draw, const std::vector<WDBParameterObject>& objects, int selected) {
+    if (!g_showLinks && !g_showAllLinks) return;
+    for (const LE::ScenarioLink& link : g_links) {
+        const bool mine = selected >= 0 && (link.from == selected || link.to == selected);
+        if (!(mine && g_showLinks) && !g_showAllLinks) continue;
+        // Arrow follows the story: a cleared zone opens the door.
+        int from = link.from, to = link.to;
+        if (link.kind == LE::LinkKind::DoorUnlock) std::swap(from, to);
+        ImVec2 a, b;
+        if (!Project(LE::GetObjectCentre(objects[from]), a) || !Project(LE::GetObjectCentre(objects[to]), b)) continue;
+        ImU32 color = LinkColor(link.kind);
+        if (!mine) color = (color & 0x00FFFFFFu) | 0x70000000u;
+        DrawArrow(draw, a, b, color, mine ? 2.5f : 1.2f);
+        if (mine) {
+            const ImVec2 mid((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
+            const std::string text = LinkShort(link.kind);
+            const ImVec2 size = ImGui::CalcTextSize(text.c_str());
+            draw->AddRectFilled(ImVec2(mid.x - 3, mid.y - 2), ImVec2(mid.x + size.x + 3, mid.y + size.y + 2), IM_COL32(0, 0, 0, 170), 3.0f);
+            draw->AddText(mid, color, text.c_str());
+        }
+    }
+}
+
 void DrawViewport(const std::vector<WDBParameterObject>& objects) {
     ImDrawList* draw = ImGui::GetBackgroundDrawList(ImGui::GetMainViewport());
     ImGuiIO& io = ImGui::GetIO();
@@ -419,6 +613,7 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
         int index;
         bool model;
         bool zone;
+        bool ghost;
         LVector corners[8];
         LVector anchor;
         ImVec2 screen[8];
@@ -449,6 +644,17 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
         shape.index = i;
         shape.zone = std::strcmp(object.kind, "volume") == 0;
         shape.model = LE::GetObjectCorners(object, shape.corners, shape.anchor);
+        if (!shape.model && g_showGhosts && LE::IsCharacter(object) && !LE::IsDeleted(object)) {
+            // Not in the level yet: pick it by the figure drawn where it will stand.
+            const f32 up = LE::GetEditorCamera().upSign;
+            const LVector& p = object.root->pos;
+            for (int c = 0; c < 8; ++c) {
+                shape.corners[c] = Offset(p, (c & 1) ? 175.0f : -175.0f, (c & 2) ? up * 720.0f : 0.0f, (c & 4) ? 175.0f : -175.0f);
+            }
+            shape.anchor = p;
+            shape.model = true;
+            shape.ghost = true;
+        }
         shape.allVisible = true;
         f32 cx = 0.0f, cy = 0.0f, cz = 0.0f;
         for (int c = 0; c < 8; ++c) {
@@ -529,13 +735,61 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
         }
     }
 
-    // Gizmo on the selected model (fixed size on screen).
+    // Story of the level: boundaries of the selected object, its links, and
+    // characters that are not in the level yet.
+    const int selectedIndex = SelectedIndex(objects);
+    {
+        std::vector<int> shapeOf(objects.size(), -1);
+        for (int s = 0; s < static_cast<int>(shapes.size()); ++s) shapeOf[shapes[s].index] = s;
+        for (int zone : BoundaryZones(selectedIndex, objects)) {
+            int si = zone >= 0 && zone < static_cast<int>(shapeOf.size()) ? shapeOf[zone] : -1;
+            Shape tmp{};
+            if (si < 0) {
+                // Zone hidden by the filters: still show the boundaries.
+                tmp.index = zone;
+                LE::GetObjectCorners(objects[zone], tmp.corners, tmp.anchor);
+                tmp.allVisible = true;
+                for (int c = 0; c < 8; ++c) {
+                    tmp.visible[c] = Project(tmp.corners[c], tmp.screen[c]);
+                    tmp.allVisible = tmp.allVisible && tmp.visible[c];
+                }
+            }
+            const Shape& z = si >= 0 ? shapes[si] : tmp;
+            const ImU32 fill = zone == selectedIndex ? IM_COL32(255, 255, 255, 28) : IM_COL32(255, 160, 40, 40);
+            const ImU32 edge = zone == selectedIndex ? IM_COL32(255, 255, 255, 230) : IM_COL32(255, 160, 40, 255);
+            if (z.allVisible) {
+                const std::vector<ImVec2> hull = ComputeHull(z.screen);
+                if (hull.size() >= 3) draw->AddConvexPolyFilled(hull.data(), static_cast<int>(hull.size()), fill);
+            }
+            DrawCorners(draw, z.screen, z.visible, edge, 2.5f);
+            if (zone != selectedIndex && z.visible[2]) {
+                DrawLabel(draw, ImVec2(z.screen[2].x, z.screen[2].y - 18.0f),
+                          Format("Boundaries of %s (zone %s)", "3E_LE_BOUNDS", ObjectName(objects, selectedIndex), ObjectName(objects, zone)));
+            }
+        }
+        DrawLinks(draw, objects, selectedIndex);
+        for (const Shape& shape : shapes) {
+            if (!shape.ghost) continue;
+            const WDBParameterObject& object = objects[shape.index];
+            const bool strong = IsSelected(object) || shape.index == hovered;
+            DrawGhost(draw, object.root->pos, LE::GetYaw(object), CategoryColor(LE::GetCategory(object)), strong);
+        }
+    }
+
+    // Gizmo on the selected object (fixed size on screen): move, rotate or resize.
+    static const ImU32 axisColors[3] = { IM_COL32(255, 60, 60, 255), IM_COL32(60, 255, 60, 255), IM_COL32(60, 120, 255, 255) };
+    const bool editable = selected && !LE::IsDeleted(*selected) && !LE::IsPlayMode();
+    const bool canRotate = editable && (std::strcmp(selected->kind, "point") == 0 || std::strcmp(selected->kind, "mesh") == 0)
+        && selected->root->type == 6 && selected->root->subType != 0;
+    const bool canScale = editable && LE::CanResize(*selected);
+    LVector gizmoAnchor = selectedAnchor;
+    if (g_tool == Tool::Scale && canScale) gizmoAnchor = LE::GetObjectCentre(*selected);
     ImVec2 center;
     GizmoAxis axes[3];
-    const bool gizmo = selected && !LE::IsDeleted(*selected) && !LE::IsPlayMode() && BuildGizmo(selectedAnchor, center, axes);
-    static const ImU32 axisColors[3] = { IM_COL32(255, 60, 60, 255), IM_COL32(60, 255, 60, 255), IM_COL32(60, 120, 255, 255) };
-    int hoveredAxis = -1;
-    if (gizmo) {
+    const bool gizmo = editable && BuildGizmo(gizmoAnchor, center, axes);
+    int hoveredAxis = -1; // 0-2 axis, 3 centre square, 4 rotate ring
+    constexpr f32 ringRadius = 75.0f;
+    if (gizmo && g_tool == Tool::Move) {
         for (int a = 0; a < 3; ++a) {
             if (axes[a].valid && DistanceToSegment(mouse, center, axes[a].end) < 8.0f) hoveredAxis = a;
         }
@@ -552,14 +806,89 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
         draw->AddRectFilled(ImVec2(center.x - 7, center.y - 7), ImVec2(center.x + 7, center.y + 7),
                             planeActive ? IM_COL32(255, 255, 255, 255) : IM_COL32(255, 220, 60, 255));
     }
+    else if (gizmo && g_tool == Tool::Rotate) {
+        if (canRotate) {
+            const f32 dist = Length(ImVec2(mouse.x - center.x, mouse.y - center.y));
+            if (std::fabs(dist - ringRadius) < 10.0f && !io.WantCaptureMouse) hoveredAxis = 4;
+            const bool active = g_drag == DragMode::Rotate || hoveredAxis == 4;
+            draw->AddCircle(center, ringRadius, active ? IM_COL32(255, 255, 255, 255) : IM_COL32(60, 120, 255, 255), 64, 3.5f);
+            ImVec2 facing;
+            const s32 yaw = LE::GetYaw(*selected);
+            if (Project(Offset(gizmoAnchor, Forward(yaw, 400.0f).x, 0.0f, Forward(yaw, 400.0f).z), facing)) {
+                const ImVec2 d(facing.x - center.x, facing.y - center.y);
+                const f32 len = Length(d);
+                if (len > 0.5f) DrawArrow(draw, center, ImVec2(center.x + d.x / len * ringRadius, center.y + d.y / len * ringRadius),
+                                          IM_COL32(255, 220, 60, 255), 3.0f);
+            }
+            char degrees[32];
+            std::snprintf(degrees, sizeof(degrees), "%d deg", static_cast<int>(std::lround(yaw * 360.0 / 65536.0)) % 360);
+            DrawLabel(draw, ImVec2(center.x + ringRadius + 6.0f, center.y - 8.0f), degrees);
+        }
+        else {
+            DrawLabel(draw, ImVec2(center.x + 12.0f, center.y - 8.0f), Text("This kind of object cannot turn.", "3E_LE_NOROTATE"));
+        }
+    }
+    else if (gizmo && g_tool == Tool::Scale) {
+        if (canScale) {
+            const bool sphere = std::strcmp(selected->kind, "sphere") == 0;
+            for (int a = 0; a < 3 && !sphere; ++a) {
+                if (axes[a].valid && DistanceToSegment(mouse, center, axes[a].end) < 8.0f) hoveredAxis = a;
+            }
+            if (std::fabs(mouse.x - center.x) < 10.0f && std::fabs(mouse.y - center.y) < 10.0f) hoveredAxis = 3;
+            if (io.WantCaptureMouse) hoveredAxis = -1;
+            for (int a = 0; a < 3 && !sphere; ++a) {
+                if (!axes[a].valid) continue;
+                const bool active = (g_drag == static_cast<DragMode>(static_cast<int>(DragMode::ScaleX) + a)) || hoveredAxis == a;
+                const ImU32 col = active ? IM_COL32(255, 255, 255, 255) : axisColors[a];
+                draw->AddLine(center, axes[a].end, col, 3.5f);
+                draw->AddRectFilled(ImVec2(axes[a].end.x - 6, axes[a].end.y - 6), ImVec2(axes[a].end.x + 6, axes[a].end.y + 6), col);
+            }
+            const bool allActive = g_drag == DragMode::ScaleAll || hoveredAxis == 3;
+            draw->AddRectFilled(ImVec2(center.x - 9, center.y - 9), ImVec2(center.x + 9, center.y + 9),
+                                allActive ? IM_COL32(255, 255, 255, 255) : IM_COL32(255, 220, 60, 255));
+            LVector half;
+            if (LE::GetHalfSize(*selected, half)) {
+                char size[64];
+                if (sphere) std::snprintf(size, sizeof(size), "R %d", half.x);
+                else std::snprintf(size, sizeof(size), "%d x %d x %d", half.x * 2, half.y * 2, half.z * 2);
+                DrawLabel(draw, ImVec2(center.x + 14.0f, center.y + 10.0f), size);
+            }
+        }
+        else {
+            DrawLabel(draw, ImVec2(center.x + 12.0f, center.y - 8.0f),
+                      Text("The game keeps this model's size; zones and areas can be resized.", "3E_LE_NOSCALE"));
+        }
+    }
 
     // Mouse: start a gizmo drag, or pick an object.
     if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !io.WantCaptureMouse && g_drag == DragMode::None) {
         if (gizmo && hoveredAxis >= 0) {
-            g_drag = hoveredAxis == 3 ? DragMode::PlaneXZ : static_cast<DragMode>(static_cast<int>(DragMode::AxisX) + hoveredAxis);
             g_dragMouseStart = mouse;
             g_dragStartPos = selected->root->pos;
             for (int a = 0; a < 3; ++a) g_dragAxisScreen[a] = axes[a].valid ? axes[a].perUnit : ImVec2(0.0f, 0.0f);
+            if (g_tool == Tool::Move) {
+                g_drag = hoveredAxis == 3 ? DragMode::PlaneXZ : static_cast<DragMode>(static_cast<int>(DragMode::AxisX) + hoveredAxis);
+            }
+            else if (g_tool == Tool::Rotate) {
+                g_drag = DragMode::Rotate;
+                g_dragStartYaw = LE::GetYaw(*selected);
+                g_dragStartAngle = std::atan2(mouse.y - center.y, mouse.x - center.x);
+                // Which way the facing turns on screen when the yaw grows.
+                ImVec2 p0, p1;
+                g_rotateSign = 1.0f;
+                if (Project(Offset(gizmoAnchor, Forward(g_dragStartYaw, 400.0f).x, 0.0f, Forward(g_dragStartYaw, 400.0f).z), p0)
+                    && Project(Offset(gizmoAnchor, Forward(g_dragStartYaw + 0x800, 400.0f).x, 0.0f, Forward(g_dragStartYaw + 0x800, 400.0f).z), p1)) {
+                    const f32 a0 = std::atan2(p0.y - center.y, p0.x - center.x);
+                    f32 a1 = std::atan2(p1.y - center.y, p1.x - center.x) - a0;
+                    while (a1 > 3.14159265f) a1 -= 6.2831853f;
+                    while (a1 < -3.14159265f) a1 += 6.2831853f;
+                    g_rotateSign = a1 >= 0.0f ? 1.0f : -1.0f;
+                }
+            }
+            else {
+                g_drag = hoveredAxis == 3 ? DragMode::ScaleAll : static_cast<DragMode>(static_cast<int>(DragMode::ScaleX) + hoveredAxis);
+                LE::GetHalfSize(*selected, g_dragStartHalf);
+            }
             LE::BeginEdit(*selected);
         }
         else if (hovered >= 0) {
@@ -570,39 +899,74 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
         }
     }
 
-    // Mouse: continue a gizmo drag (moves the object's position in the level).
+    // Mouse: continue a gizmo drag.
     if (selected && g_drag != DragMode::None && g_drag != DragMode::Look) {
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            const bool rebuild = g_drag != DragMode::ScaleX && g_drag != DragMode::ScaleY && g_drag != DragMode::ScaleZ
+                && g_drag != DragMode::ScaleAll;
             g_drag = DragMode::None;
             MarkChanged();
-            LE::RespawnLive(*selected); // rebuild the model where it was dropped
+            if (rebuild) LE::RespawnLive(*selected); // rebuild the model where it was dropped / how it faces
         }
         else {
             const ImVec2 d(mouse.x - g_dragMouseStart.x, mouse.y - g_dragMouseStart.y);
-            LVector target = g_dragStartPos;
-            if (g_drag == DragMode::PlaneXZ) {
-                const ImVec2 u = g_dragAxisScreen[0];
-                const ImVec2 v = g_dragAxisScreen[2];
-                const f32 det = u.x * v.y - u.y * v.x;
-                if (std::fabs(det) > 1e-4f) {
-                    const f32 ka = (d.x * v.y - d.y * v.x) / det;
-                    const f32 kb = (u.x * d.y - u.y * d.x) / det;
-                    target.x = Snap(g_dragStartPos.x + static_cast<s32>(std::clamp(ka, -50000.0f, 50000.0f)));
-                    target.z = Snap(g_dragStartPos.z + static_cast<s32>(std::clamp(kb, -50000.0f, 50000.0f)));
+            if (g_drag == DragMode::Rotate) {
+                f32 delta = std::atan2(mouse.y - center.y, mouse.x - center.x) - g_dragStartAngle;
+                while (delta > 3.14159265f) delta -= 6.2831853f;
+                while (delta < -3.14159265f) delta += 6.2831853f;
+                f32 yaw = static_cast<f32>(g_dragStartYaw) + g_rotateSign * delta * (65536.0f / 6.2831853f);
+                if (g_snap) {
+                    const f32 step = 65536.0f / 24.0f; // 15 degrees
+                    yaw = std::round(yaw / step) * step;
                 }
+                LE::SetYaw(*selected, static_cast<s32>(std::lround(yaw)));
             }
-            else {
-                const int axis = static_cast<int>(g_drag) - static_cast<int>(DragMode::AxisX);
+            else if (g_drag == DragMode::ScaleAll) {
+                const f32 factor = std::clamp(std::exp(-d.y * 0.006f), 0.05f, 20.0f);
+                LVector half = { static_cast<s32>(g_dragStartHalf.x * factor), static_cast<s32>(g_dragStartHalf.y * factor),
+                                 static_cast<s32>(g_dragStartHalf.z * factor) };
+                if (g_snap) { half.x = Snap(half.x); half.y = Snap(half.y); half.z = Snap(half.z); }
+                LE::SetHalfSize(*selected, half);
+            }
+            else if (g_drag == DragMode::ScaleX || g_drag == DragMode::ScaleY || g_drag == DragMode::ScaleZ) {
+                const int axis = static_cast<int>(g_drag) - static_cast<int>(DragMode::ScaleX);
                 const ImVec2 sv = g_dragAxisScreen[axis];
                 const f32 len2 = sv.x * sv.x + sv.y * sv.y;
                 if (len2 > 1e-6f) {
-                    const f32 t = std::clamp((d.x * sv.x + d.y * sv.y) / len2, -50000.0f, 50000.0f);
-                    if (axis == 0) target.x = Snap(g_dragStartPos.x + static_cast<s32>(t));
-                    if (axis == 1) target.y = Snap(g_dragStartPos.y + static_cast<s32>(t * LE::GetEditorCamera().upSign));
-                    if (axis == 2) target.z = Snap(g_dragStartPos.z + static_cast<s32>(t));
+                    const s32 t = static_cast<s32>(std::clamp((d.x * sv.x + d.y * sv.y) / len2, -50000.0f, 50000.0f));
+                    LVector half = g_dragStartHalf;
+                    if (axis == 0) half.x = Snap(g_dragStartHalf.x + t);
+                    if (axis == 1) half.y = Snap(g_dragStartHalf.y + t);
+                    if (axis == 2) half.z = Snap(g_dragStartHalf.z + t);
+                    LE::SetHalfSize(*selected, half);
                 }
             }
-            LE::MoveObject(*selected, target);
+            else {
+                LVector target = g_dragStartPos;
+                if (g_drag == DragMode::PlaneXZ) {
+                    const ImVec2 u = g_dragAxisScreen[0];
+                    const ImVec2 v = g_dragAxisScreen[2];
+                    const f32 det = u.x * v.y - u.y * v.x;
+                    if (std::fabs(det) > 1e-4f) {
+                        const f32 ka = (d.x * v.y - d.y * v.x) / det;
+                        const f32 kb = (u.x * d.y - u.y * d.x) / det;
+                        target.x = Snap(g_dragStartPos.x + static_cast<s32>(std::clamp(ka, -50000.0f, 50000.0f)));
+                        target.z = Snap(g_dragStartPos.z + static_cast<s32>(std::clamp(kb, -50000.0f, 50000.0f)));
+                    }
+                }
+                else {
+                    const int axis = static_cast<int>(g_drag) - static_cast<int>(DragMode::AxisX);
+                    const ImVec2 sv = g_dragAxisScreen[axis];
+                    const f32 len2 = sv.x * sv.x + sv.y * sv.y;
+                    if (len2 > 1e-6f) {
+                        const f32 t = std::clamp((d.x * sv.x + d.y * sv.y) / len2, -50000.0f, 50000.0f);
+                        if (axis == 0) target.x = Snap(g_dragStartPos.x + static_cast<s32>(t));
+                        if (axis == 1) target.y = Snap(g_dragStartPos.y + static_cast<s32>(t * LE::GetEditorCamera().upSign));
+                        if (axis == 2) target.z = Snap(g_dragStartPos.z + static_cast<s32>(t));
+                    }
+                }
+                LE::MoveObject(*selected, target);
+            }
         }
     }
 }
@@ -693,14 +1057,6 @@ void Nudge(const std::vector<WDBParameterObject>& objects, s32 dx, s32 dy, s32 d
     MarkChanged();
 }
 
-void RotateSelected(const std::vector<WDBParameterObject>& objects, s32 amount) {
-    const WDBParameterObject* selected = FindSelected(objects);
-    if (!selected || LE::IsDeleted(*selected)) return;
-    LE::BeginEdit(*selected);
-    selected->root->field44 = (selected->root->field44 + amount) & 0xFFFF;
-    MarkChanged();
-}
-
 void RunPendingAction(const std::vector<WDBParameterObject>& objects) {
     const PendingAction action = g_pendingAction;
     g_pendingAction = PendingAction::None;
@@ -755,7 +1111,10 @@ void HandleShortcuts(const std::vector<WDBParameterObject>& objects) {
     if (!ctrl && ImGui::IsKeyPressed(ImGuiKey_F, false)) {
         if (const WDBParameterObject* selected = FindSelected(objects)) LE::FocusCameraOn(selected->root->pos);
     }
-    if (!ctrl && ImGui::IsKeyPressed(ImGuiKey_R, false)) RotateSelected(objects, io.KeyShift ? -0x4000 : 0x4000);
+    if (!ctrl && ImGui::IsKeyPressed(ImGuiKey_W, false)) g_tool = Tool::Move;
+    if (!ctrl && ImGui::IsKeyPressed(ImGuiKey_E, false)) g_tool = Tool::Rotate;
+    if (!ctrl && ImGui::IsKeyPressed(ImGuiKey_R, false)) g_tool = Tool::Scale;
+    if (!ctrl && ImGui::IsKeyPressed(ImGuiKey_Space, false)) LE::SetFreeze(!LE::IsFreezeEnabled());
     if (io.WantCaptureKeyboard) return; // arrows navigate ImGui windows when one has focus
     const f32 up = LE::GetEditorCamera().upSign;
     if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) Nudge(objects, -1, 0, 0);
@@ -791,7 +1150,7 @@ void DrawToolbar(const std::vector<WDBParameterObject>& objects) {
         LE::SetProject(g_modName);
     }
     ImGui::SameLine();
-    if (ImGui::Button(Label("Save", "3E_LE_SAVE", "3E_LE_Save").c_str())) Save(false);
+    if (ImGui::Button(Label("Save...", "3E_LE_SAVEAS", "3E_LE_Save").c_str())) g_openSavePopup = true;
     ImGui::SameLine();
     if (ImGui::Button(Label("Apply (save + reload)", "3E_LE_APPLY", "3E_LE_Apply").c_str())) Save(true);
     ImGui::SameLine();
@@ -845,6 +1204,33 @@ void DrawToolbar(const std::vector<WDBParameterObject>& objects) {
     ImGui::SameLine();
     if (ImGui::Button(Label("Shortcuts (F1)", "3E_LE_HELPBTN", "3E_LE_HelpBtn").c_str())) g_showHelp = !g_showHelp;
 
+    // Tools: move / rotate / resize.
+    {
+        const struct { Tool tool; const char* english; const char* token; const char* id; } tools[] = {
+            { Tool::Move, "Move (W)", "3E_LE_T_MOVE", "3E_LE_TMove" },
+            { Tool::Rotate, "Rotate (E)", "3E_LE_T_ROTATE", "3E_LE_TRotate" },
+            { Tool::Scale, "Resize (R)", "3E_LE_T_SCALE", "3E_LE_TScale" },
+        };
+        for (const auto& t : tools) {
+            const bool on = g_tool == t.tool;
+            ImGui::PushStyleColor(ImGuiCol_Button, on ? ImVec4(0.85f, 0.55f, 0.1f, 1.0f) : ImVec4(0.25f, 0.25f, 0.3f, 1.0f));
+            if (ImGui::Button(Label(t.english, t.token, t.id).c_str())) g_tool = t.tool;
+            ImGui::PopStyleColor();
+            ImGui::SameLine();
+        }
+        bool freeze = LE::IsFreezeEnabled();
+        if (ImGui::Checkbox(Label("Freeze level (Space)", "3E_LE_FREEZE", "3E_LE_Freeze").c_str(), &freeze)) LE::SetFreeze(freeze);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", Text("View only: nobody moves, fights or appears while you edit. Tab plays the level.", "3E_LE_FREEZETIP").c_str());
+        ImGui::SameLine();
+        ImGui::Checkbox(Label("Story lines", "3E_LE_LINKS", "3E_LE_Links").c_str(), &g_showLinks);
+        ImGui::SameLine();
+        ImGui::Checkbox(Label("All story lines", "3E_LE_ALLLINKS", "3E_LE_AllLinks").c_str(), &g_showAllLinks);
+        ImGui::SameLine();
+        ImGui::Checkbox(Label("Hidden characters", "3E_LE_GHOSTS", "3E_LE_Ghosts").c_str(), &g_showGhosts);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", Text("Characters that enter later are drawn as figures where they will stand.", "3E_LE_GHOSTTIP").c_str());
+        ImGui::SameLine();
+        ImGui::Checkbox(Label("Scenario window", "3E_LE_SCENWIN", "3E_LE_ScenWinChk").c_str(), &g_showScenario);
+    }
     ImGui::Checkbox(Label("Snap", "3E_LE_SNAP", "3E_LE_Snap").c_str(), &g_snap);
     ImGui::SameLine();
     ImGui::SetNextItemWidth(70.0f);
@@ -880,12 +1266,148 @@ void DrawToolbar(const std::vector<WDBParameterObject>& objects) {
     }
     else {
         ImGui::TextDisabled("%s", Text("Hold right mouse: look + W A S D / Q E fly | Click a model to select | Drag arrows to move | "
-                                       "Del | Ctrl+D | Ctrl+Z | R rotate | F focus | Tab play | F1 all shortcuts",
+                                       "W move / E rotate / R resize | Del | Ctrl+D | Ctrl+Z | Space freeze | F focus | Tab play | F1 all shortcuts",
                                        "3E_LE_HELP").c_str());
     }
     if (!g_status.empty()) {
         ImGui::TextColored(g_statusIsError ? ImVec4(1.0f, 0.4f, 0.4f, 1.0f) : ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "%s",
                            g_status.c_str());
+    }
+    ImGui::End();
+}
+
+void DrawSavePopup() {
+    const char* id = "###3E_LE_SavePopup";
+    if (g_openSavePopup) {
+        ImGui::OpenPopup(id);
+        g_openSavePopup = false;
+    }
+    const std::string title = Text("Save level", "3E_LE_SAVETITLE") + id;
+    if (!ImGui::BeginPopupModal(title.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::TextUnformatted(Text("Where do you want to save your changes?", "3E_LE_SAVEQ").c_str());
+    ImGui::Separator();
+    ImGui::TextDisabled("%s", Format("Project: %s", "3E_LE_SAVEPROJ", g_modName).c_str());
+    if (ImGui::Button(Label("Save on this level", "3E_LE_SAVESAME", "3E_LE_SaveSame").c_str(), ImVec2(320.0f, 32.0f))) {
+        Save(false);
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::Spacing();
+    ImGui::TextUnformatted(Text("Or save as a new level (a separate copy; the level above stays as it is):", "3E_LE_SAVENEWQ").c_str());
+    ImGui::SetNextItemWidth(200.0f);
+    ImGui::InputText(Label("Name", "3E_LE_SAVENAME", "3E_LE_SaveName").c_str(), g_saveAsName, sizeof(g_saveAsName));
+    ImGui::SameLine();
+    if (ImGui::Button(Label("Save as new level", "3E_LE_SAVENEW", "3E_LE_SaveNew").c_str())) {
+        if (!LE::IsValidModName(g_saveAsName)) {
+            SetStatus(Text("Use letters, numbers, - and _ for the name.", "3E_LE_BADNAME"), true);
+        }
+        else {
+            SetProjectName(g_saveAsName);
+            Save(false);
+            if (!g_statusIsError) {
+                SetStatus(Format("Saved as the new level \"%s\". Export it to mods to play it.", "3E_LE_SAVEDNEW", g_saveAsName), false);
+            }
+        }
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::Spacing();
+    if (ImGui::Button(Label("Cancel", "3E_LE_CANCEL", "3E_LE_Cancel").c_str())) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
+// One clickable line of the story: clicking selects the other object.
+void ScenarioLine(const LE::ScenarioLink& link, const std::vector<WDBParameterObject>& objects, int other, int id) {
+    ImGui::PushID(id);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LinkColor(link.kind)));
+    ImGui::Bullet();
+    ImGui::SameLine();
+    const std::string sentence = LinkSentence(link, objects);
+    if (ImGui::Selectable(sentence.c_str(), false) && other >= 0) {
+        Select(objects[other]);
+    }
+    ImGui::PopStyleColor();
+    ImGui::PopID();
+}
+
+void SelectableObject(const std::vector<WDBParameterObject>& objects, int index, int id) {
+    ImGui::PushID(id);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(CategoryColor(LE::GetCategory(objects[index]))));
+    const std::string line = std::string(ObjectName(objects, index)) + "  (" + LE::DescribeObject(objects[index]) + ")";
+    if (ImGui::Selectable(line.c_str(), IsSelected(objects[index]), ImGuiSelectableFlags_AllowDoubleClick)) {
+        Select(objects[index]);
+        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) LE::FocusCameraOn(objects[index].root->pos);
+    }
+    ImGui::PopStyleColor();
+    ImGui::PopID();
+}
+
+void DrawScenario(const std::vector<WDBParameterObject>& objects) {
+    if (!g_showScenario) return;
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + 320.0f, viewport->Pos.y + 140.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(420.0f, 420.0f), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin(Label("Scenario", "3E_LE_SCENARIO", "3E_LE_ScenWin").c_str(), &g_showScenario)) {
+        ImGui::End();
+        return;
+    }
+    int id = 0;
+    const int selected = SelectedIndex(objects);
+    if (selected >= 0) {
+        ImGui::SeparatorText(Format("Story of %s", "3E_LE_STORYOF", ObjectName(objects, selected)).c_str());
+        bool any = false;
+        for (const LE::ScenarioLink& link : g_links) {
+            if (link.from != selected && link.to != selected) continue;
+            ScenarioLine(link, objects, link.from == selected ? link.to : link.from, ++id);
+            any = true;
+        }
+        if (!any) ImGui::TextDisabled("%s", Text("Nothing in the level is tied to this object.", "3E_LE_NOSTORY").c_str());
+    }
+
+    ImGui::SeparatorText(Text("The whole level", "3E_LE_STORYLEVEL").c_str());
+    // Zone by zone: who fights there, who comes in, what opens when it is cleared.
+    for (int z = 0; z < static_cast<int>(objects.size()); ++z) {
+        const WDBParameterObject& zone = objects[z];
+        if (LE::GetCategory(zone) != LE::Category::Zone || zone.root->subType != 300 || LE::IsDeleted(zone)) continue;
+        std::vector<int> members, generators, doors;
+        for (const LE::ScenarioLink& link : g_links) {
+            if (link.to != z) continue;
+            if (link.kind == LE::LinkKind::Zone) members.push_back(link.from);
+            else if (link.kind == LE::LinkKind::GeneratorZone) generators.push_back(link.from);
+            else if (link.kind == LE::LinkKind::DoorUnlock) doors.push_back(link.from);
+        }
+        const std::string header = Format("Zone %s: %d character(s)", "3E_LE_ZONEHDR", ObjectName(objects, z),
+                                          static_cast<int>(members.size())) + "###zone" + std::to_string(z);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IM_COL32(255, 160, 40, 255)));
+        const bool open = ImGui::TreeNodeEx(header.c_str(), IsSelected(zone) ? ImGuiTreeNodeFlags_DefaultOpen : 0);
+        ImGui::PopStyleColor();
+        if (ImGui::IsItemClicked()) Select(zone);
+        if (!open) continue;
+        for (int m : members) SelectableObject(objects, m, ++id);
+        for (int g : generators) {
+            for (const LE::ScenarioLink& link : g_links) {
+                if (link.from == g && link.to == z && link.kind == LE::LinkKind::GeneratorZone) ScenarioLine(link, objects, g, ++id);
+            }
+        }
+        if (doors.empty()) ImGui::TextDisabled("%s", Text("Clearing this zone opens nothing.", "3E_LE_ZONENODOOR").c_str());
+        for (int d : doors) {
+            for (const LE::ScenarioLink& link : g_links) {
+                if (link.from == d && link.to == z && link.kind == LE::LinkKind::DoorUnlock) ScenarioLine(link, objects, d, ++id);
+            }
+        }
+        ImGui::TreePop();
+    }
+    // Everything else: triggers, teleports, door destinations...
+    std::vector<const LE::ScenarioLink*> others;
+    for (const LE::ScenarioLink& link : g_links) {
+        if (link.kind != LE::LinkKind::Zone && link.kind != LE::LinkKind::GeneratorZone && link.kind != LE::LinkKind::DoorUnlock) {
+            others.push_back(&link);
+        }
+    }
+    if (!others.empty()) {
+        const std::string header = Format("Other links (%d)", "3E_LE_OTHERLINKS", static_cast<int>(others.size())) + "###others";
+        if (ImGui::TreeNode(header.c_str())) {
+            for (const LE::ScenarioLink* link : others) ScenarioLine(*link, objects, link->to, ++id);
+            ImGui::TreePop();
+        }
     }
     ImGui::End();
 }
@@ -934,6 +1456,50 @@ void DrawOutliner(const std::vector<WDBParameterObject>& objects) {
     ImGui::End();
 }
 
+// What an attribute means for this kind of object (the ids the game reads).
+std::string AttributeName(const WDBParameterObject& object, u32 id) {
+    const DBRoot* root = object.root;
+    if (LE::IsCharacter(object)) {
+        switch (id) {
+            case 5: return Text("Model", "3E_LE_A_MODEL");
+            case 12: return Text("Look (variant)", "3E_LE_A_VARIANT");
+            case 13: return Text("Health", "3E_LE_A_HEALTH");
+            case 14: return Text("Zone (boundaries)", "3E_LE_A_ZONE");
+            case 17: return Text("Behaviour", "3E_LE_A_BEHAVIOUR");
+            case 28: return Text("Drops item", "3E_LE_A_DROP");
+            default: break;
+        }
+    }
+    else if (root->type == 6 && root->subType == AITypes::TT_DOOR) {
+        switch (id) {
+            case 6: return Text("Opening speed", "3E_LE_A_DOORSPEED");
+            case 7: return Text("Opening direction", "3E_LE_A_DOORDIR");
+            case 8: return Text("Opens when this zone is cleared", "3E_LE_A_DOORZONE");
+            case 9: return Text("Opening angle", "3E_LE_A_DOORANGLE");
+            case 10: return Text("Leads to", "3E_LE_A_DOORTO");
+            default: break;
+        }
+    }
+    else if (root->type == 6 && root->subType == AITypes::TT_ENEMYGENERATOR) {
+        switch (id) {
+            case 6: return Text("Enemy type", "3E_LE_A_GENTYPE");
+            case 10: return Text("Zone it fills", "3E_LE_A_GENZONE");
+            case 11: return Text("Entry points", "3E_LE_A_GENPOINTS");
+            default: break;
+        }
+    }
+    else if (root->type == 6 && root->subType == AITypes::TT_TRIGGERTHING) {
+        if (id == 6) return Text("Switches", "3E_LE_A_TRIGTARGET");
+        if (id == 7) return Text("Trigger name", "3E_LE_A_TRIGNAME");
+    }
+    else if (root->type == 6 && root->subType == AITypes::TT_TELEPORTER && id == 6) {
+        return Text("Destination", "3E_LE_A_DEST");
+    }
+    if (id == 5) return Text("Model", "3E_LE_A_MODEL");
+    if (id == 15) return Text("Block", "3E_LE_A_BLOCK");
+    return {};
+}
+
 void DrawAttributes(const WDBParameterObject& object) {
     DBRoot* root = object.root;
     if (root->attribCount == 0) return;
@@ -941,8 +1507,10 @@ void DrawAttributes(const WDBParameterObject& object) {
     for (u32 i = 0; i < root->attribCount; ++i) {
         DBAttrib& attrib = root->attribs[i];
         ImGui::PushID(static_cast<int>(i));
-        char label[32];
-        std::snprintf(label, sizeof(label), "#%u", static_cast<unsigned>(attrib.id));
+        std::string named = AttributeName(object, attrib.id);
+        char label[160];
+        if (named.empty()) std::snprintf(label, sizeof(label), "#%u", static_cast<unsigned>(attrib.id));
+        else std::snprintf(label, sizeof(label), "%s (#%u)", named.c_str(), static_cast<unsigned>(attrib.id));
         if (attrib.type == 0) {
             char buffer[128] = {};
             if (attrib.strValue) std::snprintf(buffer, sizeof(buffer), "%s", attrib.strValue);
@@ -954,6 +1522,9 @@ void DrawAttributes(const WDBParameterObject& object) {
         }
         else {
             int value = static_cast<int>(attrib.value);
+            if (root->type == 6 && root->subType == AITypes::TT_ENEMYGENERATOR && attrib.id == 6) {
+                ImGui::TextDisabled("= %s", CharacterTypeName(attrib.value).c_str());
+            }
             if (ImGui::InputInt(label, &value)) {
                 attrib.value = static_cast<u32>(value);
                 g_respawnPending = true;
@@ -1024,6 +1595,37 @@ void DrawProperties(const std::vector<WDBParameterObject>& objects) {
         LE::MoveObject(object, { pos[0], pos[1], pos[2] });
         MarkChanged();
         g_respawnPending = true;
+    }
+    if (root->type == 6 && root->subType != 0 && (std::strcmp(object.kind, "point") == 0 || std::strcmp(object.kind, "mesh") == 0)) {
+        int degrees = static_cast<int>(std::lround(LE::GetYaw(object) * 360.0 / 65536.0)) % 360;
+        if (ImGui::SliderInt(Label("Facing (degrees)", "3E_LE_FACING", "3E_LE_Facing").c_str(), &degrees, 0, 359)) {
+            LE::CommitRemembered();
+            LE::SetYaw(object, static_cast<s32>(std::lround(degrees * 65536.0 / 360.0)));
+            MarkChanged();
+            g_respawnPending = true;
+        }
+        for (int turn = -1; turn <= 1; turn += 2) {
+            ImGui::PushID(turn);
+            if (ImGui::Button(turn < 0 ? "-90" : "+90")) {
+                LE::BeginEdit(object);
+                LE::SetYaw(object, LE::GetYaw(object) + turn * 0x4000);
+                MarkChanged();
+                g_respawnPending = true;
+            }
+            ImGui::PopID();
+            ImGui::SameLine();
+        }
+        ImGui::NewLine();
+    }
+    if (LE::CanResize(object) && std::strcmp(object.kind, "sphere") != 0) {
+        LVector half;
+        LE::GetHalfSize(object, half);
+        int size[3] = { half.x * 2, half.y * 2, half.z * 2 };
+        if (ImGui::DragInt3(Label("Size", "3E_LE_SIZE", "3E_LE_Size").c_str(), size, 8.0f, 32, 1 << 20)) {
+            LE::CommitRemembered();
+            LE::SetHalfSize(object, { size[0] / 2, size[1] / 2, size[2] / 2 });
+            MarkChanged();
+        }
     }
     int fields[3] = { root->field40, root->field44, root->field48 };
     if (ImGui::DragInt3(Label("Rotation / extra", "3E_LE_FIELDS", "3E_LE_Fields").c_str(), fields, 16.0f)) {
@@ -1192,11 +1794,12 @@ void DrawHelp() {
             { "Left click", "3E_LE_K_PICK", "select a model or icon" },
             { "Drag the arrows / yellow square", "3E_LE_K_DRAG", "move on X Y Z / on the ground" },
             { "Arrows, Page Up / Down", "3E_LE_K_NUDGE", "nudge the selection" },
-            { "R / Shift+R", "3E_LE_K_ROT", "rotate 90 degrees" },
+            { "W / E / R", "3E_LE_K_TOOLS", "move / rotate / resize tool" },
+            { "Space", "3E_LE_K_FREEZE", "freeze or run the level" },
             { "Delete, Ctrl+D, Ctrl+Z, Ctrl+Y", "3E_LE_K_EDIT", "delete, duplicate, undo, redo" },
             { "F, Esc", "3E_LE_K_FOCUS", "focus, deselect" },
             { "Tab", "3E_LE_K_TAB", "switch editor camera / play as Jackie" },
-            { "Ctrl+S, F5", "3E_LE_K_SAVE", "save, apply (save + reload)" },
+            { "Ctrl+S, F5", "3E_LE_K_SAVE", "save to this level, apply (save + reload)" },
         };
         if (ImGui::BeginTable("keys", 2, ImGuiTableFlags_RowBg)) {
             for (const auto& row : rows) {
@@ -1629,6 +2232,7 @@ void DrawEditor() {
     }
 
     const std::vector<WDBParameterObject> objects = LE::CollectLiveObjects();
+    g_links = LE::BuildScenarioLinks(objects);
     UpdateCameraInput();
     DrawViewport(objects);
     HandleShortcuts(objects);
@@ -1637,6 +2241,8 @@ void DrawEditor() {
     DrawOutliner(objects);
     DrawProperties(objects);
     DrawAddBar(objects);
+    DrawScenario(objects);
+    DrawSavePopup();
     DrawHelp();
 }
 

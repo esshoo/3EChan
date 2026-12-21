@@ -7,6 +7,7 @@
 #include "gen/charmgr.h"
 #include "gen/model.h"
 #include "p3d/fileio.h"
+#include "p3d/hash.h"
 #include "ai/thing.h"
 #include "gen/ai.h"
 #include "gen/camera.h"
@@ -1438,6 +1439,187 @@ LVector GetJackiePosition() {
         if (m->posX != 0 || m->posY != 0 || m->posZ != 0) return { m->posX, m->posY, m->posZ };
     }
     return player->pos;
+}
+
+
+// ---- view mode -----------------------------------------------------------------
+
+namespace {
+bool g_freeze = true;
+}
+
+void SetFreeze(bool freeze) {
+    g_freeze = freeze;
+}
+
+bool IsFreezeEnabled() {
+    return g_freeze;
+}
+
+bool IsSimulationFrozen() {
+    return g_freeze && IsEditorCameraActive();
+}
+
+// ---- scenario --------------------------------------------------------------------
+
+bool IsCharacter(const WDBParameterObject& object) {
+    const Category category = GetCategory(object);
+    return category == Category::Enemy || category == Category::Boss;
+}
+
+LVector GetObjectCentre(const WDBParameterObject& object) {
+    if (!object.root) return {};
+    if (IsVolumeLike(object) && !FindLiveThing(object)) {
+        const DBVolume* volume = static_cast<const DBVolume*>(object.root);
+        return { (volume->bboxMin.x + volume->bboxMax.x) / 2, (volume->bboxMin.y + volume->bboxMax.y) / 2,
+                 (volume->bboxMin.z + volume->bboxMax.z) / 2 };
+    }
+    LVector corners[8], anchor;
+    GetObjectCorners(object, corners, anchor);
+    LVector c = {};
+    for (const LVector& p : corners) { c.x += p.x / 8; c.y += p.y / 8; c.z += p.z / 8; }
+    return c;
+}
+
+u32 GetGeneratedType(const WDBParameterObject& object) {
+    const DBRoot* root = object.root;
+    if (!root || root->type != 6 || root->subType != AITypes::TT_ENEMYGENERATOR) return 0;
+    u32 value = 0;
+    return root->FindAttribValue(6, &value) ? value : 0;
+}
+
+namespace {
+bool IsFightZone(const WDBParameterObject& object) {
+    return IsVolumeLike(object) && object.root->subType == 300;
+}
+
+bool BoxContains(const DBVolume* volume, const LVector& p) {
+    const s32 x0 = std::min(volume->bboxMin.x, volume->bboxMax.x), x1 = std::max(volume->bboxMin.x, volume->bboxMax.x);
+    const s32 y0 = std::min(volume->bboxMin.y, volume->bboxMax.y), y1 = std::max(volume->bboxMin.y, volume->bboxMax.y);
+    const s32 z0 = std::min(volume->bboxMin.z, volume->bboxMax.z), z1 = std::max(volume->bboxMin.z, volume->bboxMax.z);
+    return p.x >= x0 && p.x <= x1 && p.y >= y0 - 256 && p.y <= y1 + 256 && p.z >= z0 && p.z <= z1;
+}
+
+LinkKind ClassifyLink(const WDBParameterObject& object, u32 attribId) {
+    const DBRoot* root = object.root;
+    if (IsVolumeLike(object) && root->subType == 301 && attribId == 4) return LinkKind::SubZone;
+    if (root->type != 6) return LinkKind::Other;
+    const u16 sub = root->subType;
+    if (IsCharacter(object) && attribId == 14) return LinkKind::Zone;
+    if (sub == AITypes::TT_DOOR) {
+        if (attribId == 8) return LinkKind::DoorUnlock;
+        if (attribId == 10) return LinkKind::DoorTarget;
+    }
+    if (sub == AITypes::TT_TRIGGERTHING && attribId == 6) return LinkKind::TriggerTarget;
+    if (sub == AITypes::TT_ENEMYGENERATOR) {
+        if (attribId == 10) return LinkKind::GeneratorZone;
+        if (attribId == 11) return LinkKind::GeneratorSpawn;
+    }
+    if (sub == AITypes::TT_TELEPORTER && attribId == 6) return LinkKind::Teleport;
+    if (sub == 469 && attribId == 7) return LinkKind::Teleport;
+    return LinkKind::Other;
+}
+} // namespace
+
+std::vector<ScenarioLink> BuildScenarioLinks(const std::vector<WDBParameterObject>& objects) {
+    std::vector<ScenarioLink> links;
+    std::unordered_multimap<u32, int> byName;
+    for (int i = 0; i < static_cast<int>(objects.size()); ++i) {
+        const DBRoot* root = objects[i].root;
+        if (!root || root->type == kDeletedMarker || !root->GetName() || !root->GetName()[0]) continue;
+        byName.emplace(p3dHash(root->GetName()), i);
+    }
+    for (int i = 0; i < static_cast<int>(objects.size()); ++i) {
+        const WDBParameterObject& object = objects[i];
+        const DBRoot* root = object.root;
+        if (!root || root->type == kDeletedMarker) continue;
+        bool hasZone = false;
+        for (u32 a = 0; a < root->attribCount; ++a) {
+            const DBAttrib& attrib = root->attribs[a];
+            if (attrib.type != 0 || !attrib.strValue || !attrib.strValue[0]) continue;
+            // Model and character-variant names are not links.
+            if (root->type == 6 && (attrib.id == 5 || attrib.id == 12 || (attrib.id == 11 && root->subType == AITypes::TT_DOOR))) continue;
+            const LinkKind kind = ClassifyLink(object, attrib.id);
+            const std::string list = attrib.strValue;
+            size_t start = 0;
+            int added = 0;
+            while (start <= list.size() && added < 32) {
+                size_t end = list.find(',', start);
+                if (end == std::string::npos) end = list.size();
+                std::string token = list.substr(start, end - start);
+                while (!token.empty() && token.front() == ' ') token.erase(token.begin());
+                while (!token.empty() && token.back() == ' ') token.pop_back();
+                if (!token.empty()) {
+                    const auto range = byName.equal_range(p3dHash(token.c_str()));
+                    for (auto it = range.first; it != range.second; ++it) {
+                        if (it->second == i) continue;
+                        links.push_back({ i, it->second, kind, attrib.id, false });
+                        if (kind == LinkKind::Zone) hasZone = true;
+                        ++added;
+                    }
+                }
+                start = end + 1;
+            }
+        }
+        // A character without a zone attribute fights in the zone it stands in.
+        if (IsCharacter(object) && !hasZone) {
+            for (int z = 0; z < static_cast<int>(objects.size()); ++z) {
+                if (!IsFightZone(objects[z]) || objects[z].root->type == kDeletedMarker) continue;
+                if (BoxContains(static_cast<const DBVolume*>(objects[z].root), root->pos)) {
+                    links.push_back({ i, z, LinkKind::Zone, 0, true });
+                    break;
+                }
+            }
+        }
+    }
+    return links;
+}
+
+// ---- rotate / resize -------------------------------------------------------------
+
+s32 GetYaw(const WDBParameterObject& object) {
+    return object.root ? (object.root->field44 & 0xFFFF) : 0;
+}
+
+void SetYaw(const WDBParameterObject& object, s32 yaw) {
+    if (!object.root) return;
+    object.root->field44 = yaw & 0xFFFF;
+    if (Thing* thing = FindLiveThing(object)) {
+        thing->orientation.y = static_cast<s16>(yaw & 0xFFFF);
+        if (thing->thingType <= 28u) static_cast<Humanoid*>(thing)->spawnOrientation.y = static_cast<s16>(yaw & 0xFFFF);
+        thing->UpdatePosition();
+    }
+}
+
+bool CanResize(const WDBParameterObject& object) {
+    return object.root && (IsVolumeLike(object) || IsKind(object, "sphere"));
+}
+
+bool GetHalfSize(const WDBParameterObject& object, LVector& outHalf) {
+    if (!CanResize(object)) return false;
+    if (IsKind(object, "sphere")) {
+        const s32 r = static_cast<const DBSphere*>(object.root)->radius;
+        outHalf = { r, r, r };
+        return true;
+    }
+    const DBVolume* volume = static_cast<const DBVolume*>(object.root);
+    outHalf = { std::abs(volume->bboxMax.x - volume->bboxMin.x) / 2, std::abs(volume->bboxMax.y - volume->bboxMin.y) / 2,
+                std::abs(volume->bboxMax.z - volume->bboxMin.z) / 2 };
+    return true;
+}
+
+void SetHalfSize(const WDBParameterObject& object, const LVector& half) {
+    if (!CanResize(object)) return;
+    if (IsKind(object, "sphere")) {
+        static_cast<DBSphere*>(object.root)->radius = std::max<s32>(half.x, 16);
+        return;
+    }
+    DBVolume* volume = static_cast<DBVolume*>(object.root);
+    const LVector c = { (volume->bboxMin.x + volume->bboxMax.x) / 2, (volume->bboxMin.y + volume->bboxMax.y) / 2,
+                        (volume->bboxMin.z + volume->bboxMax.z) / 2 };
+    const LVector h = { std::max<s32>(half.x, 16), std::max<s32>(half.y, 16), std::max<s32>(half.z, 16) };
+    volume->bboxMin = { c.x - h.x, c.y - h.y, c.z - h.z };
+    volume->bboxMax = { c.x + h.x, c.y + h.y, c.z + h.z };
 }
 
 }
