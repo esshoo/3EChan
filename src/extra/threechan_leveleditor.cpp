@@ -1419,8 +1419,10 @@ bool CaptureIsStale() {
     if (g_game->GetState() != GameState::Play) return false;
     if (!g_capture.valid) return true;
     if (world->GetCurLevelID() != g_capture.levelID || world->GetCurrentPetalIndex() != g_capture.petalIndex) return true;
-    // The database was scanned again without a capture (or captured mid-load).
-    return g_capture.objects.size() <= 1 && CollectWDBParameterObjects(g_database).size() > 1;
+    // A full level load closes the database after building the level (as the
+    // PSX did); only a part reload keeps it. Fewer live objects than captured
+    // means the editor has nothing to edit until the part is reloaded.
+    return CollectWDBParameterObjects(g_database).size() < g_capture.objects.size();
 }
 
 }

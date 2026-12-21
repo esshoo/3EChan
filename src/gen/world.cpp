@@ -3656,7 +3656,8 @@ bool World::LoadLevelIndex(u32 levelIndex) {
     ProcessSwitches();
 
     // PSX: Close__8Database(0)
-    if (g_database) {
+    // 3EChan: the level editor edits the database, so keep it while it is open.
+    if (g_database && !ThreeChanLevelEditor::IsEditingSession()) {
         g_database->Close();
     }
 
