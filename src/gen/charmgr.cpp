@@ -1066,7 +1066,7 @@ void CharacterManager::LoadCharacter(u32 type, CharMgrCallback* callback) {
             }
         }
         if (slotIdx < 0) {
-            LOG("[CharMgr] LoadCharacter: no empty slot for type %u", type);
+            LOG_ALWAYS("[CharMgr] LoadCharacter: no empty slot for type %u", type);
             if (callback) callback->Callback();
             return;
         }
@@ -1081,6 +1081,7 @@ void CharacterManager::LoadCharacter(u32 type, CharMgrCallback* callback) {
     if (type != 0 && resourceSlot >= 3) {
         vramYShift = static_cast<s16>(256 * (resourceSlot / 3));
         resourceSlot %= 3;
+        LOG_ALWAYS("[CharMgr] %s in extra slot %d (VRAM y+%d)", g_charNameTable[type], slotIdx, vramYShift);
     }
     struct VramShiftScope {
         explicit VramShiftScope(s16 shift) { g_charVramYShift = shift; }

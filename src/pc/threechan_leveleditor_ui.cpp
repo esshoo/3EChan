@@ -5,6 +5,7 @@
 #include "ai/thing.h"
 #include "extra/threechan_leveleditor.h"
 #include "gen/camera.h"
+#include "gen/charmgr.h"
 #include "gen/database.h"
 #include "gen/display.h"
 #include "gen/game.h"
@@ -964,6 +965,33 @@ void DrawAttributes(const WDBParameterObject& object) {
     ImGui::TreePop();
 }
 
+// Characters: whether this one got a character slot and a model, and which
+// characters the level has loaded (the game holds a limited number at once).
+void DrawCharacterStatus(const WDBParameterObject& object) {
+    const DBRoot* root = object.root;
+    if (!root || root->type != 6 || std::strcmp(object.kind, "point") != 0) return;
+    const u32 subType = root->subType;
+    if (subType < 1 || subType > 28 || !g_characterManager || LE::IsDeleted(object)) return;
+    std::string names;
+    s32 used = 0;
+    for (s32 i = 0; i < CHAR_MAX_SLOTS; ++i) {
+        const u32 type = g_characterManager->slots[i].thingType;
+        if (type == CharSlot::EMPTY_SENTINEL) continue;
+        ++used;
+        if (!names.empty()) names += ", ";
+        names += type <= 28 ? g_charNameTable[type] : "?";
+    }
+    const Thing* live = LE::FindLiveThing(object);
+    if (!g_characterManager->IsCharacterLoaded(subType)) {
+        ImGui::TextColored(ImVec4(1, 0.35f, 0.35f, 1), "%s",
+                           Format("Character not loaded: no free character slot (%d/%d used).", "3E_LE_CHARNOSLOT", used, CHAR_MAX_SLOTS).c_str());
+    }
+    else if (live && !live->model) {
+        ImGui::TextColored(ImVec4(1, 0.35f, 0.35f, 1), "%s", Text("Character loaded, but its model was not found.", "3E_LE_CHARNOMODEL").c_str());
+    }
+    ImGui::TextDisabled("%s: %s", g_charNameTable[subType], names.c_str());
+}
+
 void DrawProperties(const std::vector<WDBParameterObject>& objects) {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x - 350.0f, viewport->Pos.y + 140.0f), ImGuiCond_FirstUseEver);
@@ -987,6 +1015,7 @@ void DrawProperties(const std::vector<WDBParameterObject>& objects) {
     if (LE::IsDeleted(object)) ImGui::TextColored(ImVec4(1, 0.3f, 0.3f, 1), "%s", Text("Deleted (until you undo or revert)", "3E_LE_ISDELETED").c_str());
     else if (LE::IsAdded(object)) ImGui::TextColored(ImVec4(0.3f, 1, 0.3f, 1), "%s", Text("New object (appears after Apply)", "3E_LE_ISADDED").c_str());
     else if (LE::IsChanged(object)) ImGui::TextColored(ImVec4(1, 0.8f, 0.2f, 1), "%s", Text("Changed", "3E_LE_CHANGED").c_str());
+    DrawCharacterStatus(object);
     ImGui::Separator();
 
     int pos[3] = { root->pos.x, root->pos.y, root->pos.z };

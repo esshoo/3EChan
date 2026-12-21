@@ -562,6 +562,9 @@ Thing* AI::AddThingNoTagList(const char* name, u16 type,
                 shouldLoadCharacter = g_characterManager->GetNumberCharactersLoaded() < CHAR_MAX_SLOTS;
             }
 
+            if (!shouldLoadCharacter && !g_characterManager->IsCharacterLoaded(type)) {
+                LOG_ALWAYS("[AI] %s not loaded: all %d character slots are in use", name ? name : "?", CHAR_MAX_SLOTS);
+            }
             if (shouldLoadCharacter) {
                 g_characterManager->EnableCache(type, 1);
                 g_characterManager->LoadCharacter(type, nullptr);
