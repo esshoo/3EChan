@@ -125,6 +125,12 @@ struct Icon {
     int index; // into the live list
 };
 
+// Editor windows stay inside the game window: a window dragged past its edge
+// would otherwise become its own system window and hide behind the game.
+void KeepInGameWindow() {
+    ImGui::SetNextWindowViewport(ImGui::GetMainViewport()->ID);
+}
+
 void SetStatus(const std::string& message, bool isError) {
     g_status = message;
     g_statusIsError = isError;
@@ -761,6 +767,16 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
                 const std::vector<ImVec2> hull = ComputeHull(z.screen);
                 if (hull.size() >= 3) draw->AddConvexPolyFilled(hull.data(), static_cast<int>(hull.size()), fill);
             }
+            else {
+                // Zone partly behind the camera: shade the faces that are in view.
+                static const int faces[6][4] = { { 0, 2, 6, 4 }, { 1, 3, 7, 5 }, { 0, 1, 5, 4 },
+                                                 { 2, 3, 7, 6 }, { 0, 1, 3, 2 }, { 4, 5, 7, 6 } };
+                for (const auto& f : faces) {
+                    if (z.visible[f[0]] && z.visible[f[1]] && z.visible[f[2]] && z.visible[f[3]]) {
+                        draw->AddQuadFilled(z.screen[f[0]], z.screen[f[1]], z.screen[f[2]], z.screen[f[3]], fill);
+                    }
+                }
+            }
             DrawCorners(draw, z.screen, z.visible, edge, 2.5f);
             if (zone != selectedIndex && z.visible[2]) {
                 DrawLabel(draw, ImVec2(z.screen[2].x, z.screen[2].y - 18.0f),
@@ -1131,6 +1147,7 @@ void DrawToolbar(const std::vector<WDBParameterObject>& objects) {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x * 0.5f, viewport->Pos.y + 24.0f), ImGuiCond_FirstUseEver,
                             ImVec2(0.5f, 0.0f));
+    KeepInGameWindow();
     if (!ImGui::Begin(Label("Level Editor", "3E_LE_TAB", "3E_LE_Toolbar").c_str(), nullptr,
                       ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
@@ -1321,9 +1338,13 @@ void ScenarioLine(const LE::ScenarioLink& link, const std::vector<WDBParameterOb
     ImGui::Bullet();
     ImGui::SameLine();
     const std::string sentence = LinkSentence(link, objects);
-    if (ImGui::Selectable(sentence.c_str(), false) && other >= 0) {
-        Select(objects[other]);
+    ImGui::TextWrapped("%s", sentence.c_str());
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        const ImVec2 lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(lo.x, hi.y), hi, LinkColor(link.kind));
     }
+    if (ImGui::IsItemClicked() && other >= 0) Select(objects[other]);
     ImGui::PopStyleColor();
     ImGui::PopID();
 }
@@ -1343,8 +1364,9 @@ void SelectableObject(const std::vector<WDBParameterObject>& objects, int index,
 void DrawScenario(const std::vector<WDBParameterObject>& objects) {
     if (!g_showScenario) return;
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + 320.0f, viewport->Pos.y + 140.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(420.0f, 420.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + 10.0f, viewport->Pos.y + 610.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(300.0f, std::max(200.0f, viewport->Size.y - 620.0f)), ImGuiCond_FirstUseEver);
+    KeepInGameWindow();
     if (!ImGui::Begin(Label("Scenario", "3E_LE_SCENARIO", "3E_LE_ScenWin").c_str(), &g_showScenario)) {
         ImGui::End();
         return;
@@ -1416,6 +1438,7 @@ void DrawOutliner(const std::vector<WDBParameterObject>& objects) {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + 10.0f, viewport->Pos.y + 140.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(300.0f, 460.0f), ImGuiCond_FirstUseEver);
+    KeepInGameWindow();
     if (!ImGui::Begin(Label("Objects", "3E_LE_OUTLINER", "3E_LE_Outliner").c_str())) {
         ImGui::End();
         return;
@@ -1567,6 +1590,7 @@ void DrawProperties(const std::vector<WDBParameterObject>& objects) {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x - 350.0f, viewport->Pos.y + 140.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(340.0f, 580.0f), ImGuiCond_FirstUseEver);
+    KeepInGameWindow();
     if (!ImGui::Begin(Label("Properties", "3E_LE_PROPS", "3E_LE_Props").c_str())) {
         ImGui::End();
         return;
@@ -1704,6 +1728,7 @@ void DrawAddBar(const std::vector<WDBParameterObject>& objects) {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + 320.0f, viewport->Pos.y + viewport->Size.y - 190.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(std::max(400.0f, viewport->Size.x - 680.0f), 180.0f), ImGuiCond_FirstUseEver);
+    KeepInGameWindow();
     if (!ImGui::Begin(Label("Add bar", "3E_LE_ADDBAR", "3E_LE_AddBar").c_str())) {
         ImGui::End();
         return;
@@ -1786,6 +1811,7 @@ void DrawAddBar(const std::vector<WDBParameterObject>& objects) {
 void DrawHelp() {
     if (!g_showHelp) return;
     ImGui::SetNextWindowSize(ImVec2(420.0f, 0.0f), ImGuiCond_FirstUseEver);
+    KeepInGameWindow();
     if (ImGui::Begin(Label("Shortcuts", "3E_LE_HELPWIN", "3E_LE_HelpWin").c_str(), &g_showHelp, ImGuiWindowFlags_AlwaysAutoResize)) {
         static const char* const rows[][3] = {
             { "Right mouse + move", "3E_LE_K_LOOK", "look around" },
