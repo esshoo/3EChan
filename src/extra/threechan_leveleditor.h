@@ -285,6 +285,8 @@ std::vector<LevelScene> BuildScenes(const std::vector<WDBParameterObject>& objec
 // position); -1 when it is outside every block.
 int BlockOfObject(const WDBParameterObject& object);
 bool GetBlockBounds(u32 blockNum, LVector& outMin, LVector& outMax);
+// Bounds of what the block draws (its geometry), else its volume.
+bool GetBlockDrawnBounds(u32 blockNum, LVector& outMin, LVector& outMax);
 // Draw only these blocks while the editor camera is on (empty: the whole level).
 void SetShownBlocks(const std::vector<u32>& blocks);
 bool IsBlockShown(u32 blockNum);

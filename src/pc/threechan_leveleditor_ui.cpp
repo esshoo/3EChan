@@ -663,9 +663,12 @@ void ApplySceneFilter() {
     else LE::SetShownBlocks({});
 }
 
+int g_openSceneRequest = -1; // open this scene's entry in the map list
+
 void FocusScene(int scene) {
     if (scene < 0 || scene >= static_cast<int>(g_scenes.size())) return;
     g_activeScene = scene;
+    g_openSceneRequest = scene;
     LE::FocusCameraOnBox(g_scenes[scene].min, g_scenes[scene].max);
 }
 
@@ -1652,6 +1655,7 @@ void DrawLevelMap(const std::vector<WDBParameterObject>& objects) {
                                    + "###scene" + std::to_string(s);
         const bool active = s == g_activeScene;
         if (active) ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.1f, 0.5f, 0.65f, 1.0f));
+        if (g_openSceneRequest >= 0) ImGui::SetNextItemOpen(s == g_openSceneRequest);
         const bool open = ImGui::CollapsingHeader(header.c_str(), active ? ImGuiTreeNodeFlags_DefaultOpen : 0);
         if (active) ImGui::PopStyleColor();
         if (ImGui::IsItemHovered()) g_hoverScene = s;
@@ -1678,6 +1682,7 @@ void DrawLevelMap(const std::vector<WDBParameterObject>& objects) {
         DrawSceneObjects(objects, scene, id);
         ImGui::PopID();
     }
+    g_openSceneRequest = -1;
     ImGui::Separator();
     DrawLayers();
 }

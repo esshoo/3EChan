@@ -17,6 +17,7 @@
 #include "gen/world.h"
 #include "gen/block.h"
 #include "gen/blockmgr.h"
+#include "gen/geometry.h"
 #include "extra/modloader.h"
 #include "pc/apppaths.h"
 #include "pc/debugui.h"
@@ -1674,6 +1675,16 @@ bool GetBlockBounds(u32 blockNum, LVector& outMin, LVector& outMax) {
     return true;
 }
 
+bool GetBlockDrawnBounds(u32 blockNum, LVector& outMin, LVector& outMax) {
+    const Block* block = FindBlock(blockNum);
+    if (!block) return false;
+    if (!block->primGeom) return GetBlockBounds(blockNum, outMin, outMax);
+    const tPrimGeom* g = block->primGeom;
+    outMin = { block->posX + g->bboxMinX, block->posY + g->bboxMinY, block->posZ + g->bboxMinZ };
+    outMax = { block->posX + g->bboxMaxX, block->posY + g->bboxMaxY, block->posZ + g->bboxMaxZ };
+    return true;
+}
+
 int BlockOfObject(const WDBParameterObject& object) {
     const DBRoot* root = object.root;
     if (!root || !g_blockManager) return -1;
@@ -1803,7 +1814,7 @@ std::vector<LevelScene> BuildScenes(const std::vector<WDBParameterObject>& objec
         bool first = true;
         for (u32 number : scene.blocks) {
             LVector lo, hi;
-            if (!GetBlockBounds(number, lo, hi)) continue;
+            if (!GetBlockDrawnBounds(number, lo, hi)) continue;
             if (first) { scene.min = lo; scene.max = hi; first = false; continue; }
             scene.min = { std::min(scene.min.x, lo.x), std::min(scene.min.y, lo.y), std::min(scene.min.z, lo.z) };
             scene.max = { std::max(scene.max.x, hi.x), std::max(scene.max.y, hi.y), std::max(scene.max.z, hi.z) };
