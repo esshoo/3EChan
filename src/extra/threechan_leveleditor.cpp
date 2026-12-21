@@ -264,9 +264,8 @@ Thing* SpawnLive(const WDBParameterObject& object) {
         return g_ai->AddThingNoTagList(root->GetName(), root->subType, &root->pos, reinterpret_cast<const SVector*>(&root->field40),
                                        mesh->fileName, root);
     }
-    if (IsKind(object, "line") || IsKind(object, "volume")) {
-        return g_ai->AddThingNoTagList(root->GetName(), root->subType, &root->pos, nullptr, nullptr, root);
-    }
+    // Lines and volumes (zones, doors, triggers) are wired up at level load;
+    // they become active after Apply.
     return nullptr;
 }
 
@@ -828,8 +827,8 @@ bool SaveMod(const std::string& modName, std::string& outPath, u32& outCount, st
 }
 
 bool ReloadCurrentPetal() {
-    if (!CaptureMatchesWorld()) return false;
-    World* world = g_game->GetWorld();
+    World* world = g_game ? g_game->GetWorld() : nullptr;
+    if (!world) return false;
     const GameState state = g_game->GetState();
     if (state != GameState::PrePlay && state != GameState::Play) return false;
 
@@ -883,7 +882,7 @@ void GetCameraForward(f32& fx, f32& fy, f32& fz) {
 void FocusCameraOn(const LVector& point) {
     f32 fx, fy, fz;
     GetCameraForward(fx, fy, fz);
-    constexpr f32 distance = 1500.0f;
+    constexpr f32 distance = 4000.0f;
     g_camera.x = static_cast<f32>(point.x) - fx * distance;
     g_camera.y = static_cast<f32>(point.y) - fy * distance;
     g_camera.z = static_cast<f32>(point.z) - fz * distance;
@@ -1407,8 +1406,21 @@ bool OpenModInProject(const std::string& name, std::string& message) {
 
 void RespawnLive(const WDBParameterObject& object) {
     if (!object.root) return;
-    KillLive(FindLiveThing(object));
+    Thing* live = FindLiveThing(object);
+    if (!live || live == Player::s_player) return; // only rebuild what the game is running
+    KillLive(live);
     if (object.root->type != kDeletedMarker) SpawnLive(object);
+}
+
+bool CaptureIsStale() {
+    if (!g_game) return false;
+    World* world = g_game->GetWorld();
+    if (!world || !g_database) return false;
+    if (g_game->GetState() != GameState::Play) return false;
+    if (!g_capture.valid) return true;
+    if (world->GetCurLevelID() != g_capture.levelID || world->GetCurrentPetalIndex() != g_capture.petalIndex) return true;
+    // The database was scanned again without a capture (or captured mid-load).
+    return g_capture.objects.size() <= 1 && CollectWDBParameterObjects(g_database).size() > 1;
 }
 
 }

@@ -570,6 +570,7 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
             g_drag = DragMode::None;
             MarkChanged();
+            LE::RespawnLive(*selected); // rebuild the model where it was dropped
         }
         else {
             const ImVec2 d(mouse.x - g_dragMouseStart.x, mouse.y - g_dragMouseStart.y);
@@ -958,6 +959,7 @@ void DrawProperties(const std::vector<WDBParameterObject>& objects) {
         LE::CommitRemembered();
         LE::MoveObject(object, { pos[0], pos[1], pos[2] });
         MarkChanged();
+        g_respawnPending = true;
     }
     int fields[3] = { root->field40, root->field44, root->field48 };
     if (ImGui::DragInt3(Label("Rotation / extra", "3E_LE_FIELDS", "3E_LE_Fields").c_str(), fields, 16.0f)) {
@@ -1498,6 +1500,23 @@ void DrawEditor() {
             LE::ReloadCurrentPetal();
         }
         wasSession = session;
+        // Entering a level can leave the editor with a stale copy of it: reload
+        // once so what you see is what you edit.
+        static int staleReloads = 0;
+        static s32 staleLevel = -1;
+        static u32 staleFrames = 0;
+        if (session && LE::CaptureIsStale()) {
+            const s32 level = g_game->GetWorld()->GetCurLevelID();
+            if (level != staleLevel) { staleLevel = level; staleReloads = 0; }
+            if (++staleFrames > 30 && staleReloads < 2) {
+                staleFrames = 0;
+                ++staleReloads;
+                g_hasSelection = false;
+                LE::ReloadCurrentPetal();
+                SetStatus(Text("Loading level...", "3E_LE_LOADING"), false);
+            }
+        }
+        else staleFrames = 0;
     }
     RunPendingNewLevel();
     if (g_exitRequested) {

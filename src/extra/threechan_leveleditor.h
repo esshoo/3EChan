@@ -191,6 +191,10 @@ bool OpenModInProject(const std::string& name, std::string& message);
 // to type, rotation or attributes show immediately.
 void RespawnLive(const WDBParameterObject& object);
 
+// True when the editor's copy of the level does not match the level that is
+// running (for example right after entering a level); reload to fix it.
+bool CaptureIsStale();
+
 // New empty level: removes every enemy, boss, generator and pickup of the
 // loaded level part (the map, Jackie, doors and zones stay) and saves it as
 // its own mod, ready to be filled from the add bar.
