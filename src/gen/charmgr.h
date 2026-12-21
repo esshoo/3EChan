@@ -95,9 +95,10 @@ struct AnimCallback : public CharMgrCallback {
 // PSX: CharacterManager (~3004 bytes)
 // Singleton manager for character slots, model loading, animation handles.
 // Global: gp+796
-// 3EChan: 8 slots (PSX had 4) so the level editor can add characters that
-// the level did not load originally.
-static constexpr s32 CHAR_MAX_SLOTS = 8;
+// 3EChan: 7 slots (PSX had 4) so the level editor can add characters that
+// the level did not load originally. Slots 4-6 reuse the RR copies of slots
+// 1-3 with their textures moved 256 lines down in VRAM (see LoadCharacter).
+static constexpr s32 CHAR_MAX_SLOTS = 7;
 static constexpr s32 CHAR_MAX_ANIMS = 255;
 
 class CharacterManager : public Manager {

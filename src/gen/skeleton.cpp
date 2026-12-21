@@ -191,6 +191,8 @@ static ClutAnimData* ParseClutAnimChunk(const u8* data, u32 size) {
     return clutAnim;
 }
 
+s16 g_charVramYShift = 0;
+
 STreeData* ParseP3DStreamFull(const u8* data,
                               u32 size,
                               CompositeAnimData** outCompositeAnim,
@@ -254,6 +256,7 @@ STreeData* ParseP3DStreamFull(const u8* data,
                 s16 rw = p3dReadS16LE(data + tp); tp += 2;
                 s16 rh = p3dReadS16LE(data + tp); tp += 2;
                 tp += 4; // type
+                ry = static_cast<s16>(ry + g_charVramYShift);
 
                 if (rw > 0 && rh > 0 && rw <= 1024 && rh <= 512 &&
                     tp + (u32)(rw * rh * 2) <= tend) {
@@ -913,9 +916,9 @@ void BuildPerJointMeshes(OriginalSTree* original, const u8* primGeomData, u32 pr
                 if (packetSize < 52) { primCursor += packetSize; polyIdx++; continue; }
                 SkinVertex v0 = makeSkinVert(vi0), v1 = makeSkinVert(vi1);
                 SkinVertex v2 = makeSkinVert(vi2), v3 = makeSkinVert(vi3);
-                const u16 tpage = p3dReadU16LE(pkt + 26);
+                const u16 tpage = CharVramShiftTPage(p3dReadU16LE(pkt + 26));
                 f32 tp = (f32)tpage;
-                f32 cb = (f32)p3dReadU16LE(pkt + 14);
+                f32 cb = (f32)CharVramShiftCba(p3dReadU16LE(pkt + 14));
                 if ((cmd & 0x2u) != 0u && !hasSemiTransMode) {
                     semiTransMode = static_cast<u8>((tpage >> 5) & 3u);
                     hasSemiTransMode = true;
@@ -945,9 +948,9 @@ void BuildPerJointMeshes(OriginalSTree* original, const u8* primGeomData, u32 pr
                 if (packetSize < 40) { primCursor += packetSize; polyIdx++; continue; }
                 SkinVertex v0 = makeSkinVert(vi0), v1 = makeSkinVert(vi1);
                 SkinVertex v2 = makeSkinVert(vi2), v3 = makeSkinVert(vi3);
-                const u16 tpage = p3dReadU16LE(pkt + 22);
+                const u16 tpage = CharVramShiftTPage(p3dReadU16LE(pkt + 22));
                 f32 tp = (f32)tpage;
-                f32 cb = (f32)p3dReadU16LE(pkt + 14);
+                f32 cb = (f32)CharVramShiftCba(p3dReadU16LE(pkt + 14));
                 if ((cmd & 0x2u) != 0u && !hasSemiTransMode) {
                     semiTransMode = static_cast<u8>((tpage >> 5) & 3u);
                     hasSemiTransMode = true;
@@ -973,9 +976,9 @@ void BuildPerJointMeshes(OriginalSTree* original, const u8* primGeomData, u32 pr
                 else if (cmdBase == 0x34) {
                 if (packetSize < 40) { primCursor += packetSize; polyIdx++; continue; }
                 SkinVertex v0 = makeSkinVert(vi0), v1 = makeSkinVert(vi1), v2 = makeSkinVert(vi2);
-                const u16 tpage = p3dReadU16LE(pkt + 26);
+                const u16 tpage = CharVramShiftTPage(p3dReadU16LE(pkt + 26));
                 f32 tp = (f32)tpage;
-                f32 cb = (f32)p3dReadU16LE(pkt + 14);
+                f32 cb = (f32)CharVramShiftCba(p3dReadU16LE(pkt + 14));
                 if ((cmd & 0x2u) != 0u && !hasSemiTransMode) {
                     semiTransMode = static_cast<u8>((tpage >> 5) & 3u);
                     hasSemiTransMode = true;
@@ -1001,9 +1004,9 @@ void BuildPerJointMeshes(OriginalSTree* original, const u8* primGeomData, u32 pr
                 else if (cmdBase == 0x24) {
                 if (packetSize < 32) { primCursor += packetSize; polyIdx++; continue; }
                 SkinVertex v0 = makeSkinVert(vi0), v1 = makeSkinVert(vi1), v2 = makeSkinVert(vi2);
-                const u16 tpage = p3dReadU16LE(pkt + 22);
+                const u16 tpage = CharVramShiftTPage(p3dReadU16LE(pkt + 22));
                 f32 tp = (f32)tpage;
-                f32 cb = (f32)p3dReadU16LE(pkt + 14);
+                f32 cb = (f32)CharVramShiftCba(p3dReadU16LE(pkt + 14));
                 if ((cmd & 0x2u) != 0u && !hasSemiTransMode) {
                     semiTransMode = static_cast<u8>((tpage >> 5) & 3u);
                     hasSemiTransMode = true;

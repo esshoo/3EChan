@@ -8,6 +8,17 @@ struct CompositeAnimData;
 // When requested, also preserves the raw character composite animation
 // definition from chunk 0x4007. textureScope (e.g. the character name) is used
 // to look up mod texture overrides nested under "{textureScope}/{name}".
+// 3EChan: characters the level editor adds beyond the 3 PSX NPC slots reuse a
+// slot's model copy, so their textures go 256 lines lower in VRAM (the PSX
+// framebuffer area, unused on PC) and their polygons point there.
+extern s16 g_charVramYShift;
+inline u16 CharVramShiftTPage(u16 tpage) {
+    return g_charVramYShift ? static_cast<u16>(tpage + ((g_charVramYShift / 256) << 4)) : tpage;
+}
+inline u16 CharVramShiftCba(u16 cba) {
+    return g_charVramYShift ? static_cast<u16>(cba + (static_cast<u16>(g_charVramYShift) << 6)) : cba;
+}
+
 STreeData* ParseP3DStreamFull(const u8* data,
                               u32 size,
                               CompositeAnimData** outCompositeAnim = nullptr,

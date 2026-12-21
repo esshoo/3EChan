@@ -1074,7 +1074,18 @@ void CharacterManager::LoadCharacter(u32 type, CharMgrCallback* callback) {
 
     // PSX: player slot 0 uses RR pair 2/3, while NPC slots 1-3 use ordinal
     // 0-2 to select RR pairs 2/3, 4/5, 6/7.
-    const s32 resourceSlot = (type == 0) ? slotIdx : (slotIdx - 1);
+    s32 resourceSlot = (type == 0) ? slotIdx : (slotIdx - 1);
+    // 3EChan: the .RR file only has copies for the 3 PSX NPC slots. Extra slots
+    // (level editor) reuse one and move its textures to the lower VRAM half.
+    s16 vramYShift = 0;
+    if (type != 0 && resourceSlot >= 3) {
+        vramYShift = static_cast<s16>(256 * (resourceSlot / 3));
+        resourceSlot %= 3;
+    }
+    struct VramShiftScope {
+        explicit VramShiftScope(s16 shift) { g_charVramYShift = shift; }
+        ~VramShiftScope() { g_charVramYShift = 0; }
+    } vramShiftScope(vramYShift);
     s32 rrIdx = resourceSlot * 2 + 3;
 
     if (!IsValidRRResourceIndex(cf, rrIdx) || !IsValidRRResourceIndex(cf, rrIdx - 1)) {
