@@ -1467,6 +1467,11 @@ bool IsCharacter(const WDBParameterObject& object) {
     return category == Category::Enemy || category == Category::Boss;
 }
 
+bool HasVisibleModel(const WDBParameterObject& object) {
+    const Thing* thing = FindLiveThing(object);
+    return thing && thing->model;
+}
+
 LVector GetObjectCentre(const WDBParameterObject& object) {
     if (!object.root) return {};
     if (IsVolumeLike(object) && !FindLiveThing(object)) {
@@ -1506,6 +1511,7 @@ LinkKind ClassifyLink(const WDBParameterObject& object, u32 attribId) {
     if (root->type != 6) return LinkKind::Other;
     const u16 sub = root->subType;
     if (IsCharacter(object) && attribId == 14) return LinkKind::Zone;
+    if (IsCharacter(object) && attribId == 33) return LinkKind::SubZone;
     if (sub == AITypes::TT_DOOR) {
         if (attribId == 8) return LinkKind::DoorUnlock;
         if (attribId == 10) return LinkKind::DoorTarget;

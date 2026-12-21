@@ -451,7 +451,13 @@ bool InsideHull(const ImVec2 pts[8], const ImVec2& p) {
 const char* ObjectName(const std::vector<WDBParameterObject>& objects, int index) {
     if (index < 0 || index >= static_cast<int>(objects.size()) || !objects[index].root) return "?";
     const char* name = objects[index].root->GetName();
-    return name && name[0] ? name : "?";
+    if (name && name[0]) return name;
+    // Unnamed object: its kind and number in the level.
+    static std::string names[8];
+    static int next = 0;
+    std::string& text = names[next++ & 7];
+    text = LE::DescribeObject(objects[index]) + " #" + std::to_string(objects[index].ordinal + 1);
+    return text.c_str();
 }
 
 std::string CharacterTypeName(u32 type) {
@@ -650,7 +656,7 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
         shape.index = i;
         shape.zone = std::strcmp(object.kind, "volume") == 0;
         shape.model = LE::GetObjectCorners(object, shape.corners, shape.anchor);
-        if (!shape.model && g_showGhosts && LE::IsCharacter(object) && !LE::IsDeleted(object)) {
+        if (g_showGhosts && LE::IsCharacter(object) && !LE::IsDeleted(object) && !LE::HasVisibleModel(object)) {
             // Not in the level yet: pick it by the figure drawn where it will stand.
             const f32 up = LE::GetEditorCamera().upSign;
             const LVector& p = object.root->pos;
@@ -1143,6 +1149,8 @@ void HandleShortcuts(const std::vector<WDBParameterObject>& objects) {
 
 // ---------------------------------------------------------------- windows
 
+void DrawSavePopup();
+
 void DrawToolbar(const std::vector<WDBParameterObject>& objects) {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x * 0.5f, viewport->Pos.y + 24.0f), ImGuiCond_FirstUseEver,
@@ -1209,6 +1217,7 @@ void DrawToolbar(const std::vector<WDBParameterObject>& objects) {
         if (ImGui::Button(Label("Cancel", "3E_LE_CANCEL", "3E_LE_Cancel").c_str())) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
+    DrawSavePopup();
     ImGui::SameLine();
     if (ImGui::Button(Label("Discard", "3E_LE_DISCARD", "3E_LE_Discard").c_str())) {
         if (LE::ReloadCurrentPetal()) {
@@ -1293,14 +1302,17 @@ void DrawToolbar(const std::vector<WDBParameterObject>& objects) {
     ImGui::End();
 }
 
+// Drawn inside the toolbar window (popups belong to the window that opens them).
 void DrawSavePopup() {
-    const char* id = "###3E_LE_SavePopup";
     if (g_openSavePopup) {
-        ImGui::OpenPopup(id);
+        ImGui::OpenPopup("3E_LE_SavePopup");
         g_openSavePopup = false;
     }
-    const std::string title = Text("Save level", "3E_LE_SAVETITLE") + id;
-    if (!ImGui::BeginPopupModal(title.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowViewport(viewport->ID);
+    if (!ImGui::BeginPopup("3E_LE_SavePopup", ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "%s", Text("Save level", "3E_LE_SAVETITLE").c_str());
     ImGui::TextUnformatted(Text("Where do you want to save your changes?", "3E_LE_SAVEQ").c_str());
     ImGui::Separator();
     ImGui::TextDisabled("%s", Format("Project: %s", "3E_LE_SAVEPROJ", g_modName).c_str());
@@ -2268,7 +2280,6 @@ void DrawEditor() {
     DrawProperties(objects);
     DrawAddBar(objects);
     DrawScenario(objects);
-    DrawSavePopup();
     DrawHelp();
 }
 

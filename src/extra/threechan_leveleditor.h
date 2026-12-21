@@ -233,6 +233,8 @@ struct ScenarioLink {
 };
 std::vector<ScenarioLink> BuildScenarioLinks(const std::vector<WDBParameterObject>& objects);
 bool IsCharacter(const WDBParameterObject& object);
+// True when the object is in the level with a model the game draws.
+bool HasVisibleModel(const WDBParameterObject& object);
 // Centre of an object: the zone box centre for zones, the live model for things.
 LVector GetObjectCentre(const WDBParameterObject& object);
 // Enemy type an enemy generator makes (0 when none).
