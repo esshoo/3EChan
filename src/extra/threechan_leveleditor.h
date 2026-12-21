@@ -122,6 +122,8 @@ bool IsEditorCameraActive();
 EditorCamera& GetEditorCamera();
 void GetCameraForward(f32& fx, f32& fy, f32& fz);
 void FocusCameraOn(const LVector& point);
+// Looks down at a whole box (a scene) from above and in front.
+void FocusCameraOnBox(const LVector& lo, const LVector& hi);
 LVector GetPlacementPoint(); // point in front of the camera for new objects
 
 // Called by the game loop each frame, after gameplay and before rendering.
@@ -250,6 +252,43 @@ bool CanResize(const WDBParameterObject& object);
 // Half sizes of the box (or radius in x for spheres), around the centre.
 bool GetHalfSize(const WDBParameterObject& object, LVector& outHalf);
 void SetHalfSize(const WDBParameterObject& object, const LVector& half);
+
+// ---- level map -------------------------------------------------------------------
+// A level has up to 3 parts (petals); the game loads one part at a time. A part
+// is a chain of blocks (attribute 15 = block number, 17 = next/previous override,
+// as Block::GetNextBlockNumber reads it). Jackie leaves an area through a
+// Teleporter (often behind a door that opens when its zone is cleared), which
+// drops him on another block. A scene is the run of blocks from the start of
+// the part, or from a block a Teleporter lands on, to the next such block.
+struct SceneExit {
+    int teleporter = -1; // object index
+    int door = -1;       // door that leads to the teleporter (-1: none)
+    int zone = -1;       // zone that must be cleared to open the door (-1: none)
+    int trigger = -1;    // trigger that switches the teleporter (-1: none)
+    int target = -1;     // destination point
+    int toScene = -1;
+    u32 fromBlock = 0;
+    u32 toBlock = 0;
+};
+struct LevelScene {
+    std::vector<u32> blocks;    // in chain order
+    LVector min = {}, max = {}; // bounds of its blocks
+    std::vector<int> objects;   // object indices inside its blocks
+    std::vector<SceneExit> exits;
+    std::vector<int> entries;   // scenes that lead here
+    int enemies = 0;
+    int zones = 0;
+};
+std::vector<LevelScene> BuildScenes(const std::vector<WDBParameterObject>& objects,
+                                    const std::vector<ScenarioLink>& links);
+// Block an object stands in (attribute 15 when the game gives one, else by
+// position); -1 when it is outside every block.
+int BlockOfObject(const WDBParameterObject& object);
+bool GetBlockBounds(u32 blockNum, LVector& outMin, LVector& outMax);
+// Draw only these blocks while the editor camera is on (empty: the whole level).
+void SetShownBlocks(const std::vector<u32>& blocks);
+bool IsBlockShown(u32 blockNum);
+bool HasShownBlocks();
 
 // Restores the loaded level part to the original game: drops unsaved edits,
 // deletes this part's file from the mod, reloads.

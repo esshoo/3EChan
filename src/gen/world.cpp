@@ -4205,6 +4205,7 @@ void World::DrawEverythingHandler(const LVector* playerPos) {
         Block* block = drawWholeLevel ? blockMgr.GetBlock(i)
                                       : blockMgr.GetBlockByBlockNumber(blockMgr.GetAlreadyLoadedBlockNum(i));
         if (!block || !block->primGeom) continue;
+        if (drawWholeLevel && !ThreeChanLevelEditor::IsBlockShown(block->blockNum)) continue;
 
         s32 distSq, zDepth;
         computeBlockToPointDistances(block, playerPos, &distSq, &zDepth);

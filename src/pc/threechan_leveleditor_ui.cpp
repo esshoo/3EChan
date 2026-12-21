@@ -108,6 +108,12 @@ bool g_showScenario = true;  // scenario window
 bool g_openSavePopup = false;
 char g_saveAsName[49] = "MyLevel2";
 std::vector<LE::ScenarioLink> g_links; // this frame
+// Level map: the loaded part split into scenes the way the game links them.
+std::vector<LE::LevelScene> g_scenes;
+std::vector<int> g_objectScene; // object index -> scene (-1: none)
+int g_activeScene = -1;
+int g_hoverScene = -1;
+bool g_isolateScene = false; // draw only the chosen scene
 ImVec2 g_dragMouseStart;
 LVector g_dragStartPos = {};
 ImVec2 g_dragAxisScreen[3];
@@ -615,6 +621,76 @@ void DrawLinks(ImDrawList* draw, const std::vector<WDBParameterObject>& objects,
     }
 }
 
+// ---------------------------------------------------------------- level map
+
+void DrawWorldBox(ImDrawList* draw, const LVector& lo, const LVector& hi, ImU32 color, f32 thickness) {
+    ImVec2 screen[8];
+    bool visible[8];
+    for (int c = 0; c < 8; ++c) {
+        const LVector p = { (c & 1) ? hi.x : lo.x, (c & 2) ? hi.y : lo.y, (c & 4) ? hi.z : lo.z };
+        visible[c] = Project(p, screen[c]);
+    }
+    DrawCorners(draw, screen, visible, color, thickness);
+}
+
+void UpdateScenes(const std::vector<WDBParameterObject>& objects) {
+    static int frames = 0;
+    static size_t lastCount = 0;
+    static s32 lastLevel = -1;
+    static u32 lastPetal = 0;
+    const bool partChanged = LE::CapturedLevelID() != lastLevel || LE::CapturedPetalIndex() != lastPetal;
+    if (partChanged) {
+        g_activeScene = -1;
+        g_isolateScene = false;
+    }
+    if (!partChanged && objects.size() == lastCount && ++frames < 20 && !g_scenes.empty()) return;
+    frames = 0;
+    lastCount = objects.size();
+    lastLevel = LE::CapturedLevelID();
+    lastPetal = LE::CapturedPetalIndex();
+    g_scenes = LE::BuildScenes(objects, g_links);
+    g_objectScene.assign(objects.size(), -1);
+    for (int s = 0; s < static_cast<int>(g_scenes.size()); ++s) {
+        for (int index : g_scenes[s].objects) g_objectScene[index] = s;
+    }
+    if (g_activeScene >= static_cast<int>(g_scenes.size())) g_activeScene = -1;
+}
+
+void ApplySceneFilter() {
+    if (g_isolateScene && g_activeScene >= 0 && g_activeScene < static_cast<int>(g_scenes.size())) {
+        LE::SetShownBlocks(g_scenes[g_activeScene].blocks);
+    }
+    else LE::SetShownBlocks({});
+}
+
+void FocusScene(int scene) {
+    if (scene < 0 || scene >= static_cast<int>(g_scenes.size())) return;
+    g_activeScene = scene;
+    LE::FocusCameraOnBox(g_scenes[scene].min, g_scenes[scene].max);
+}
+
+void DrawSceneOverlay(ImDrawList* draw, const std::vector<WDBParameterObject>& objects) {
+    for (int s = 0; s < static_cast<int>(g_scenes.size()); ++s) {
+        const bool active = s == g_activeScene;
+        if (!active && s != g_hoverScene) continue;
+        const LE::LevelScene& scene = g_scenes[s];
+        const ImU32 color = active ? IM_COL32(80, 220, 255, 230) : IM_COL32(80, 220, 255, 120);
+        DrawWorldBox(draw, scene.min, scene.max, color, active ? 2.5f : 1.5f);
+        ImVec2 at;
+        const LVector top = { (scene.min.x + scene.max.x) / 2, LE::GetEditorCamera().upSign < 0 ? scene.min.y : scene.max.y,
+                              (scene.min.z + scene.max.z) / 2 };
+        if (Project(top, at)) DrawLabel(draw, at, Format("Scene %d", "3E_LE_SCENELABEL", s + 1));
+        // Exits: teleporter -> where it drops Jackie.
+        for (const LE::SceneExit& exit : scene.exits) {
+            ImVec2 a, b;
+            if (!Project(LE::GetObjectCentre(objects[exit.teleporter]), a) || !Project(objects[exit.target].root->pos, b)) continue;
+            DrawArrow(draw, a, b, IM_COL32(90, 255, 120, 230), 2.5f);
+            DrawLabel(draw, ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f),
+                      Format("-> scene %d", "3E_LE_TOSCENE", exit.toScene + 1));
+        }
+    }
+}
+
 void DrawViewport(const std::vector<WDBParameterObject>& objects) {
     ImDrawList* draw = ImGui::GetBackgroundDrawList(ImGui::GetMainViewport());
     ImGuiIO& io = ImGui::GetIO();
@@ -651,6 +727,8 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
         const bool selected = IsSelected(object);
         if (!selected && !g_categoryVisible[CategoryIndex(category)]) continue;
         if (LE::IsDeleted(object) && LE::IsAdded(object) && !selected) continue;
+        if (!selected && g_isolateScene && g_activeScene >= 0
+            && (i >= static_cast<int>(g_objectScene.size()) || g_objectScene[i] != g_activeScene)) continue;
 
         Shape shape{};
         shape.index = i;
@@ -790,6 +868,7 @@ void DrawViewport(const std::vector<WDBParameterObject>& objects) {
             }
         }
         DrawLinks(draw, objects, selectedIndex);
+        DrawSceneOverlay(draw, objects);
         for (const Shape& shape : shapes) {
             if (!shape.ghost) continue;
             const WDBParameterObject& object = objects[shape.index];
@@ -1373,6 +1452,9 @@ void SelectableObject(const std::vector<WDBParameterObject>& objects, int index,
     ImGui::PopID();
 }
 
+void DrawOtherLinksImpl(const std::vector<WDBParameterObject>& objects, int& id);
+void DrawOtherLinks(const std::vector<WDBParameterObject>& objects, int& id) { DrawOtherLinksImpl(objects, id); }
+
 void DrawScenario(const std::vector<WDBParameterObject>& objects) {
     if (!g_showScenario) return;
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
@@ -1396,11 +1478,16 @@ void DrawScenario(const std::vector<WDBParameterObject>& objects) {
         if (!any) ImGui::TextDisabled("%s", Text("Nothing in the level is tied to this object.", "3E_LE_NOSTORY").c_str());
     }
 
-    ImGui::SeparatorText(Text("The whole level", "3E_LE_STORYLEVEL").c_str());
-    // Zone by zone: who fights there, who comes in, what opens when it is cleared.
-    for (int z = 0; z < static_cast<int>(objects.size()); ++z) {
+    ImGui::TextDisabled("%s", Text("The level, scene by scene, is in the Level map tab.", "3E_LE_SEEMAP").c_str());
+    // Everything else: triggers, teleports, door destinations...
+    DrawOtherLinks(objects, id);
+    ImGui::End();
+}
+
+// Who fights in a zone, who comes in, what opens when it is cleared.
+void DrawZoneTree(const std::vector<WDBParameterObject>& objects, int z, int& id) {
+    {
         const WDBParameterObject& zone = objects[z];
-        if (LE::GetCategory(zone) != LE::Category::Zone || zone.root->subType != 300 || LE::IsDeleted(zone)) continue;
         std::vector<int> members, generators, doors;
         for (const LE::ScenarioLink& link : g_links) {
             if (link.to != z) continue;
@@ -1414,7 +1501,7 @@ void DrawScenario(const std::vector<WDBParameterObject>& objects) {
         const bool open = ImGui::TreeNodeEx(header.c_str(), IsSelected(zone) ? ImGuiTreeNodeFlags_DefaultOpen : 0);
         ImGui::PopStyleColor();
         if (ImGui::IsItemClicked()) Select(zone);
-        if (!open) continue;
+        if (!open) return;
         for (int m : members) SelectableObject(objects, m, ++id);
         for (int g : generators) {
             for (const LE::ScenarioLink& link : g_links) {
@@ -1429,7 +1516,9 @@ void DrawScenario(const std::vector<WDBParameterObject>& objects) {
         }
         ImGui::TreePop();
     }
-    // Everything else: triggers, teleports, door destinations...
+}
+
+void DrawOtherLinksImpl(const std::vector<WDBParameterObject>& objects, int& id) {
     std::vector<const LE::ScenarioLink*> others;
     for (const LE::ScenarioLink& link : g_links) {
         if (link.kind != LE::LinkKind::Zone && link.kind != LE::LinkKind::GeneratorZone && link.kind != LE::LinkKind::DoorUnlock) {
@@ -1443,7 +1532,154 @@ void DrawScenario(const std::vector<WDBParameterObject>& objects) {
             ImGui::TreePop();
         }
     }
-    ImGui::End();
+}
+
+void RequestLoad(int choiceIndex);
+bool ChoiceIsLoaded(int choiceIndex);
+
+void DrawLayers() {
+    if (!ImGui::CollapsingHeader(Label("Layers", "3E_LE_LAYERS", "3E_LE_Layers").c_str())) return;
+    for (int c = 0; c < 11; ++c) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(CategoryColor(static_cast<LE::Category>(c))));
+        ImGui::Checkbox((CategoryLabel(static_cast<LE::Category>(c)) + "##layer" + std::to_string(c)).c_str(), &g_categoryVisible[c]);
+        ImGui::PopStyleColor();
+        if (c % 2 == 0 && c < 10) ImGui::SameLine(150.0f);
+    }
+    ImGui::Separator();
+    ImGui::Checkbox(Label("Zone boxes", "3E_LE_ZONES", "3E_LE_LZones").c_str(), &g_showZones);
+    ImGui::SameLine(150.0f);
+    ImGui::Checkbox(Label("Labels", "3E_LE_LABELS", "3E_LE_LLabels").c_str(), &g_showLabels);
+    ImGui::Checkbox(Label("Story lines", "3E_LE_LINKS", "3E_LE_LLinks").c_str(), &g_showLinks);
+    ImGui::SameLine(150.0f);
+    ImGui::Checkbox(Label("All story lines", "3E_LE_ALLLINKS", "3E_LE_LAllLinks").c_str(), &g_showAllLinks);
+    ImGui::Checkbox(Label("Hidden characters", "3E_LE_GHOSTS", "3E_LE_LGhosts").c_str(), &g_showGhosts);
+    ImGui::SameLine(150.0f);
+    ImGui::Checkbox(Label("Icons", "3E_LE_ICONS", "3E_LE_LIcons").c_str(), &g_showIcons);
+}
+
+void DrawSceneObjects(const std::vector<WDBParameterObject>& objects, const LE::LevelScene& scene, int& id) {
+    std::vector<int> byCategory[11];
+    for (int index : scene.objects) {
+        if (LE::IsDeleted(objects[index]) && LE::IsAdded(objects[index])) continue;
+        byCategory[CategoryIndex(LE::GetCategory(objects[index]))].push_back(index);
+    }
+    for (int c = 0; c < 11; ++c) {
+        if (byCategory[c].empty()) continue;
+        const LE::Category category = static_cast<LE::Category>(c);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(CategoryColor(category)));
+        const std::string header = CategoryLabel(category) + " (" + std::to_string(byCategory[c].size()) + ")###sc"
+                                   + std::to_string(++id);
+        const bool open = ImGui::TreeNode(header.c_str());
+        ImGui::PopStyleColor();
+        if (!open) continue;
+        for (int index : byCategory[c]) SelectableObject(objects, index, ++id);
+        ImGui::TreePop();
+    }
+}
+
+void DrawSceneExit(const std::vector<WDBParameterObject>& objects, const LE::SceneExit& exit, int& id) {
+    ImGui::PushID(++id);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.4f, 1.0f, 0.5f, 1.0f));
+    const std::string head = Format("-> to scene %d (block %d)", "3E_LE_EXITTO", exit.toScene + 1, static_cast<int>(exit.toBlock));
+    if (ImGui::Selectable(head.c_str())) FocusScene(exit.toScene);
+    ImGui::PopStyleColor();
+    ImGui::Indent();
+    auto line = [&](int index, const std::string& text) {
+        if (index < 0) return;
+        if (ImGui::Selectable((text + "##x" + std::to_string(++id)).c_str(), IsSelected(objects[index]))) Select(objects[index]);
+    };
+    line(exit.door, Format("Door: %s", "3E_LE_X_DOOR", ObjectName(objects, exit.door >= 0 ? exit.door : 0)));
+    line(exit.zone, Format("Opens when zone %s is cleared", "3E_LE_X_ZONE", ObjectName(objects, exit.zone >= 0 ? exit.zone : 0)));
+    line(exit.trigger, Format("Switched by: %s", "3E_LE_X_TRIG", ObjectName(objects, exit.trigger >= 0 ? exit.trigger : 0)));
+    line(exit.teleporter, Format("Teleporter: %s", "3E_LE_X_TELE", ObjectName(objects, exit.teleporter)));
+    line(exit.target, Format("Lands at: %s", "3E_LE_X_TARGET", ObjectName(objects, exit.target)));
+    ImGui::Unindent();
+    ImGui::PopID();
+}
+
+void DrawLevelMap(const std::vector<WDBParameterObject>& objects) {
+    // The level's parts: the game loads one at a time.
+    int loaded = -1;
+    const int levelCount = static_cast<int>(sizeof(kLevels) / sizeof(kLevels[0]));
+    for (int i = 0; i < levelCount; ++i) {
+        if (ChoiceIsLoaded(i)) loaded = i;
+    }
+    if (loaded >= 0) {
+        const int first = loaded < 20 ? (loaded / 4) * 4 : loaded;
+        const int count = loaded < 20 ? 4 : 1;
+        ImGui::TextUnformatted(Text("Parts of this level:", "3E_LE_PARTS").c_str());
+        ImGui::BeginDisabled(g_dirty);
+        for (int i = first; i < first + count; ++i) {
+            if (i > first) ImGui::SameLine();
+            const bool current = i == loaded;
+            if (current) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.55f, 0.1f, 1.0f));
+            if (ImGui::Button(kLevels[i].label) && !current) {
+                g_levelChoice = i;
+                RequestLoad(i);
+            }
+            if (current) ImGui::PopStyleColor();
+        }
+        ImGui::EndDisabled();
+        if (g_dirty) ImGui::TextDisabled("%s", Text("Save before moving to another part.", "3E_LE_PARTSAVE").c_str());
+    }
+    ImGui::Separator();
+    if (g_scenes.empty()) {
+        ImGui::TextDisabled("%s", Text("No blocks are loaded for this part.", "3E_LE_NOSCENES").c_str());
+        DrawLayers();
+        return;
+    }
+    ImGui::Checkbox(Label("Show only the chosen scene", "3E_LE_ISOLATE", "3E_LE_Isolate").c_str(), &g_isolateScene);
+    ImGui::SameLine();
+    if (ImGui::SmallButton(Label("Whole part", "3E_LE_WHOLEPART", "3E_LE_WholePart").c_str())) {
+        g_activeScene = -1;
+        g_isolateScene = false;
+        LVector lo = g_scenes[0].min, hi = g_scenes[0].max;
+        for (const LE::LevelScene& scene : g_scenes) {
+            lo = { std::min(lo.x, scene.min.x), std::min(lo.y, scene.min.y), std::min(lo.z, scene.min.z) };
+            hi = { std::max(hi.x, scene.max.x), std::max(hi.y, scene.max.y), std::max(hi.z, scene.max.z) };
+        }
+        LE::FocusCameraOnBox(lo, hi);
+    }
+    ImGui::TextUnformatted(Format("Scenes in this part: %d", "3E_LE_SCENES", static_cast<int>(g_scenes.size())).c_str());
+
+    g_hoverScene = -1;
+    int id = 1000;
+    for (int s = 0; s < static_cast<int>(g_scenes.size()); ++s) {
+        const LE::LevelScene& scene = g_scenes[s];
+        const std::string header = Format("Scene %d - blocks %d-%d - %d enemies - %d zones", "3E_LE_SCENEHDR", s + 1,
+                                          static_cast<int>(scene.blocks.front()), static_cast<int>(scene.blocks.back()),
+                                          scene.enemies, scene.zones)
+                                   + "###scene" + std::to_string(s);
+        const bool active = s == g_activeScene;
+        if (active) ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.1f, 0.5f, 0.65f, 1.0f));
+        const bool open = ImGui::CollapsingHeader(header.c_str(), active ? ImGuiTreeNodeFlags_DefaultOpen : 0);
+        if (active) ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) g_hoverScene = s;
+        if (ImGui::IsItemClicked()) g_activeScene = s;
+        if (!open) continue;
+        ImGui::PushID(s);
+        if (ImGui::Button(Label("Go to scene", "3E_LE_GOSCENE", "3E_LE_GoScene").c_str())) FocusScene(s);
+        for (int from : scene.entries) {
+            ImGui::TextDisabled("%s", Format("Entered from scene %d", "3E_LE_FROMSCENE", from + 1).c_str());
+        }
+        // Fight zones of the scene.
+        bool anyZone = false;
+        for (int index : scene.objects) {
+            const WDBParameterObject& zone = objects[index];
+            if (LE::GetCategory(zone) != LE::Category::Zone || zone.root->subType != 300 || LE::IsDeleted(zone)) continue;
+            if (!anyZone) ImGui::SeparatorText(Text("Fight zones", "3E_LE_ZONESIN").c_str());
+            anyZone = true;
+            DrawZoneTree(objects, index, id);
+        }
+        ImGui::SeparatorText(Text("Exits", "3E_LE_EXITS").c_str());
+        if (scene.exits.empty()) ImGui::TextDisabled("%s", Text("No exit: the part ends here.", "3E_LE_NOEXIT").c_str());
+        for (const LE::SceneExit& exit : scene.exits) DrawSceneExit(objects, exit, id);
+        ImGui::SeparatorText(Text("In this scene", "3E_LE_CONTENTS").c_str());
+        DrawSceneObjects(objects, scene, id);
+        ImGui::PopID();
+    }
+    ImGui::Separator();
+    DrawLayers();
 }
 
 void DrawOutliner(const std::vector<WDBParameterObject>& objects) {
@@ -1451,7 +1687,20 @@ void DrawOutliner(const std::vector<WDBParameterObject>& objects) {
     ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + 10.0f, viewport->Pos.y + 140.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(300.0f, 460.0f), ImGuiCond_FirstUseEver);
     KeepInGameWindow();
-    if (!ImGui::Begin(Label("Objects", "3E_LE_OUTLINER", "3E_LE_Outliner").c_str())) {
+    if (!ImGui::Begin(Label("Level", "3E_LE_LEVELWIN", "3E_LE_Outliner").c_str())) {
+        ImGui::End();
+        return;
+    }
+    if (!ImGui::BeginTabBar("##leveltabs")) {
+        ImGui::End();
+        return;
+    }
+    if (ImGui::BeginTabItem(Label("Level map", "3E_LE_MAPTAB", "3E_LE_MapTab").c_str())) {
+        DrawLevelMap(objects);
+        ImGui::EndTabItem();
+    }
+    if (!ImGui::BeginTabItem(Label("Objects", "3E_LE_OUTLINER", "3E_LE_ObjTab").c_str())) {
+        ImGui::EndTabBar();
         ImGui::End();
         return;
     }
@@ -1488,6 +1737,8 @@ void DrawOutliner(const std::vector<WDBParameterObject>& objects) {
             }
         }
     }
+    ImGui::EndTabItem();
+    ImGui::EndTabBar();
     ImGui::End();
 }
 
@@ -2246,7 +2497,10 @@ void DrawEditor() {
         if (ImGui::Begin(Label("Level Editor", "3E_LE_TAB", "3E_LE_MainWindow").c_str(), &g_windowOpen)) DrawTab();
         ImGui::End();
     }
-    if (!LE::IsEditorOpen()) return;
+    if (!LE::IsEditorOpen()) {
+        LE::SetShownBlocks({});
+        return;
+    }
 
     if (!LE::IsEditorModeActive()) {
         // Waiting for a level in Play state (loading, menu, cutscene...).
@@ -2271,6 +2525,8 @@ void DrawEditor() {
 
     const std::vector<WDBParameterObject> objects = LE::CollectLiveObjects();
     g_links = LE::BuildScenarioLinks(objects);
+    UpdateScenes(objects);
+    ApplySceneFilter();
     UpdateCameraInput();
     DrawViewport(objects);
     HandleShortcuts(objects);

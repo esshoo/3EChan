@@ -2100,3 +2100,78 @@ Nintendo Switch
 [3E_LE_ZONENODOOR]
 تخليص المنطقة دي مش بيفتح حاجة.
 
+[3E_LE_LEVELWIN]
+المرحلة
+
+[3E_LE_MAPTAB]
+خريطة المرحلة
+
+[3E_LE_SEEMAP]
+المرحلة كلها، منظر منظر، موجودة في تبويب خريطة المرحلة.
+
+[3E_LE_PARTS]
+أجزاء المرحلة:
+
+[3E_LE_PARTSAVE]
+احفظ الأول قبل ما تنقل لجزء تاني.
+
+[3E_LE_NOSCENES]
+مفيش بلوكات محمّلة للجزء ده.
+
+[3E_LE_ISOLATE]
+اعرض المنظر المختار بس
+
+[3E_LE_WHOLEPART]
+الجزء كله
+
+[3E_LE_SCENES]
+المناظر في الجزء ده: %d
+
+[3E_LE_SCENEHDR]
+منظر %d - بلوكات %d-%d - %d عدو - %d منطقة
+
+[3E_LE_SCENELABEL]
+منظر %d
+
+[3E_LE_TOSCENE]
+<- منظر %d
+
+[3E_LE_GOSCENE]
+روح للمنظر
+
+[3E_LE_FROMSCENE]
+بتدخله من منظر %d
+
+[3E_LE_ZONESIN]
+مناطق القتال
+
+[3E_LE_EXITS]
+المخارج
+
+[3E_LE_NOEXIT]
+مفيش مخرج: الجزء بيخلص هنا.
+
+[3E_LE_EXITTO]
+<- لمنظر %d (بلوك %d)
+
+[3E_LE_X_DOOR]
+باب: %s
+
+[3E_LE_X_ZONE]
+بيتفتح لما منطقة %s تخلص
+
+[3E_LE_X_TRIG]
+بيشغّله: %s
+
+[3E_LE_X_TELE]
+تليبورت: %s
+
+[3E_LE_X_TARGET]
+بينزل عند: %s
+
+[3E_LE_CONTENTS]
+جوه المنظر ده
+
+[3E_LE_LAYERS]
+الطبقات
+

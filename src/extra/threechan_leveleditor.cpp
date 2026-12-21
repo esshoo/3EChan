@@ -15,6 +15,8 @@
 #include "gen/display.h"
 #include "gen/game.h"
 #include "gen/world.h"
+#include "gen/block.h"
+#include "gen/blockmgr.h"
 #include "extra/modloader.h"
 #include "pc/apppaths.h"
 #include "pc/debugui.h"
@@ -892,6 +894,18 @@ void FocusCameraOn(const LVector& point) {
     g_camera.z = static_cast<f32>(point.z) - fz * distance;
 }
 
+void FocusCameraOnBox(const LVector& lo, const LVector& hi) {
+    const f32 sx = static_cast<f32>(hi.x - lo.x), sy = static_cast<f32>(hi.y - lo.y), sz = static_cast<f32>(hi.z - lo.z);
+    const f32 size = std::sqrt(sx * sx + sy * sy + sz * sz);
+    g_camera.pitch = -0.75f; // looking down
+    f32 fx, fy, fz;
+    GetCameraForward(fx, fy, fz);
+    const f32 distance = std::max(2000.0f, size * 0.8f);
+    g_camera.x = (lo.x + hi.x) * 0.5f - fx * distance;
+    g_camera.y = (lo.y + hi.y) * 0.5f - fy * distance;
+    g_camera.z = (lo.z + hi.z) * 0.5f - fz * distance;
+}
+
 LVector GetPlacementPoint() {
     f32 fx, fy, fz;
     GetCameraForward(fx, fy, fz);
@@ -1626,6 +1640,204 @@ void SetHalfSize(const WDBParameterObject& object, const LVector& half) {
     const LVector h = { std::max<s32>(half.x, 16), std::max<s32>(half.y, 16), std::max<s32>(half.z, 16) };
     volume->bboxMin = { c.x - h.x, c.y - h.y, c.z - h.z };
     volume->bboxMax = { c.x + h.x, c.y + h.y, c.z + h.z };
+}
+
+// ---- level map -------------------------------------------------------------------
+
+namespace {
+
+std::vector<u32> g_shownBlocks;
+
+const Block* FindBlock(u32 blockNum) {
+    if (!g_blockManager) return nullptr;
+    for (u32 i = 0; i < g_blockManager->GetNumBlocks(); ++i) {
+        const Block* block = g_blockManager->GetBlock(i);
+        if (block && block->blockNum == blockNum) return block;
+    }
+    return nullptr;
+}
+
+bool NumericAttrib(const DBRoot* root, u32 id, u32& out) {
+    const DBAttrib* attrib = root ? root->FindAttrib(id) : nullptr;
+    if (!attrib || attrib->type == 0) return false;
+    out = attrib->value;
+    return true;
+}
+
+} // namespace
+
+bool GetBlockBounds(u32 blockNum, LVector& outMin, LVector& outMax) {
+    const Block* block = FindBlock(blockNum);
+    if (!block) return false;
+    outMin = { block->posX + block->halfExtNegX, block->posY + block->halfExtNegY, block->posZ + block->halfExtNegZ };
+    outMax = { block->posX + block->halfExtPosX, block->posY + block->halfExtPosY, block->posZ + block->halfExtPosZ };
+    return true;
+}
+
+int BlockOfObject(const WDBParameterObject& object) {
+    const DBRoot* root = object.root;
+    if (!root || !g_blockManager) return -1;
+    u32 number = 0;
+    if (root->type == 6 && NumericAttrib(root, 15, number) && FindBlock(number)) return static_cast<int>(number);
+    const LVector p = GetObjectCentre(object);
+    int best = -1;
+    double bestScore = 0.0;
+    for (u32 i = 0; i < g_blockManager->GetNumBlocks(); ++i) {
+        const Block* block = g_blockManager->GetBlock(i);
+        if (!block) continue;
+        LVector lo, hi;
+        GetBlockBounds(block->blockNum, lo, hi);
+        const double dx = std::max<double>({ 0.0, static_cast<double>(lo.x) - p.x, static_cast<double>(p.x) - hi.x });
+        const double dy = std::max<double>({ 0.0, static_cast<double>(lo.y) - p.y, static_cast<double>(p.y) - hi.y });
+        const double dz = std::max<double>({ 0.0, static_cast<double>(lo.z) - p.z, static_cast<double>(p.z) - hi.z });
+        const double outside = dx * dx + dy * dy + dz * dz;
+        // Inside wins; among blocks that hold it, the smallest one.
+        const double volume = (static_cast<double>(hi.x) - lo.x) * (static_cast<double>(hi.z) - lo.z);
+        const double score = outside > 0.0 ? 1e30 + outside : volume;
+        if (best < 0 || score < bestScore) { best = block->blockNum; bestScore = score; }
+    }
+    return (bestScore >= 1e30 && bestScore - 1e30 > 4096.0 * 4096.0) ? -1 : best;
+}
+
+std::vector<LevelScene> BuildScenes(const std::vector<WDBParameterObject>& objects,
+                                    const std::vector<ScenarioLink>& links) {
+    std::vector<LevelScene> scenes;
+    if (!g_blockManager || g_blockManager->GetNumBlocks() == 0) return scenes;
+
+    // Teleporters: where they stand and where they lead.
+    std::vector<SceneExit> exits;
+    for (int i = 0; i < static_cast<int>(objects.size()); ++i) {
+        const DBRoot* root = objects[i].root;
+        if (!root || root->type != 6 || root->subType != AITypes::TT_TELEPORTER) continue;
+        SceneExit exit;
+        exit.teleporter = i;
+        const int from = BlockOfObject(objects[i]);
+        if (from < 0) continue;
+        exit.fromBlock = static_cast<u32>(from);
+        for (const ScenarioLink& link : links) {
+            if (link.from == i && link.kind == LinkKind::Teleport) exit.target = link.to;
+            if (link.to == i && link.kind == LinkKind::DoorTarget) exit.door = link.from;
+            if (link.to == i && link.kind == LinkKind::TriggerTarget) exit.trigger = link.from;
+        }
+        if (exit.target < 0) continue;
+        u32 number = 0;
+        if (NumericAttrib(objects[exit.target].root, 15, number) && FindBlock(number)) exit.toBlock = number;
+        else {
+            const int to = BlockOfObject(objects[exit.target]);
+            if (to < 0) continue;
+            exit.toBlock = static_cast<u32>(to);
+        }
+        if (exit.door >= 0) {
+            for (const ScenarioLink& link : links) {
+                if (link.from == exit.door && link.kind == LinkKind::DoorUnlock) { exit.zone = link.to; break; }
+            }
+        }
+        exits.push_back(exit);
+    }
+
+    // Blocks in chain order: start at the lowest block nobody leads to, follow
+    // GetNextBlockNumber; blocks left over start their own chain.
+    std::vector<u32> order;
+    std::map<u32, bool> visited;
+    std::vector<u32> numbers;
+    for (u32 i = 0; i < g_blockManager->GetNumBlocks(); ++i) {
+        if (const Block* block = g_blockManager->GetBlock(i)) numbers.push_back(block->blockNum);
+    }
+    std::sort(numbers.begin(), numbers.end());
+    std::map<u32, bool> chainStart;
+    for (u32 number : numbers) {
+        if (visited[number]) continue;
+        chainStart[number] = true;
+        for (const Block* block = FindBlock(number); block && !visited[block->blockNum];
+             block = FindBlock(block->GetNextBlockNumber())) {
+            visited[block->blockNum] = true;
+            order.push_back(block->blockNum);
+        }
+    }
+
+    // A scene starts at the start of a chain and where a teleporter lands.
+    std::map<u32, bool> landing;
+    for (const SceneExit& exit : exits) landing[exit.toBlock] = true;
+    std::map<u32, int> sceneOfBlock;
+    for (u32 number : order) {
+        if (scenes.empty() || chainStart[number] || landing[number]) scenes.emplace_back();
+        scenes.back().blocks.push_back(number);
+        sceneOfBlock[number] = static_cast<int>(scenes.size()) - 1;
+    }
+
+    for (SceneExit& exit : exits) {
+        const auto from = sceneOfBlock.find(exit.fromBlock);
+        const auto to = sceneOfBlock.find(exit.toBlock);
+        if (from == sceneOfBlock.end() || to == sceneOfBlock.end()) continue;
+        exit.toScene = to->second;
+        scenes[from->second].exits.push_back(exit);
+    }
+
+    // Number the scenes in play order: from the first one through its exits.
+    std::vector<int> playOrder;
+    std::vector<bool> placed(scenes.size(), false);
+    for (size_t seed = 0; seed < scenes.size(); ++seed) {
+        if (placed[seed]) continue;
+        std::vector<int> queue{ static_cast<int>(seed) };
+        placed[seed] = true;
+        for (size_t q = 0; q < queue.size(); ++q) {
+            playOrder.push_back(queue[q]);
+            for (const SceneExit& exit : scenes[queue[q]].exits) {
+                if (exit.toScene >= 0 && !placed[exit.toScene]) { placed[exit.toScene] = true; queue.push_back(exit.toScene); }
+            }
+        }
+    }
+    std::vector<int> newIndex(scenes.size());
+    for (size_t i = 0; i < playOrder.size(); ++i) newIndex[playOrder[i]] = static_cast<int>(i);
+    std::vector<LevelScene> sorted(scenes.size());
+    for (size_t i = 0; i < scenes.size(); ++i) {
+        LevelScene& scene = sorted[newIndex[i]];
+        scene = std::move(scenes[i]);
+        for (SceneExit& exit : scene.exits) exit.toScene = newIndex[exit.toScene];
+    }
+    for (u32 number : order) sceneOfBlock[number] = newIndex[sceneOfBlock[number]];
+    scenes = std::move(sorted);
+
+    for (size_t s = 0; s < scenes.size(); ++s) {
+        LevelScene& scene = scenes[s];
+        bool first = true;
+        for (u32 number : scene.blocks) {
+            LVector lo, hi;
+            if (!GetBlockBounds(number, lo, hi)) continue;
+            if (first) { scene.min = lo; scene.max = hi; first = false; continue; }
+            scene.min = { std::min(scene.min.x, lo.x), std::min(scene.min.y, lo.y), std::min(scene.min.z, lo.z) };
+            scene.max = { std::max(scene.max.x, hi.x), std::max(scene.max.y, hi.y), std::max(scene.max.z, hi.z) };
+        }
+        for (const SceneExit& exit : scene.exits) {
+            if (exit.toScene >= 0) scenes[exit.toScene].entries.push_back(static_cast<int>(s));
+        }
+    }
+    for (int i = 0; i < static_cast<int>(objects.size()); ++i) {
+        const DBRoot* root = objects[i].root;
+        if (!root || root->type == kDeletedMarker) continue;
+        const int block = BlockOfObject(objects[i]);
+        if (block < 0) continue;
+        const auto it = sceneOfBlock.find(static_cast<u32>(block));
+        if (it == sceneOfBlock.end()) continue;
+        LevelScene& scene = scenes[it->second];
+        scene.objects.push_back(i);
+        const Category category = GetCategory(objects[i]);
+        if (category == Category::Enemy || category == Category::Boss) ++scene.enemies;
+        if (IsFightZone(objects[i])) ++scene.zones;
+    }
+    return scenes;
+}
+
+void SetShownBlocks(const std::vector<u32>& blocks) {
+    g_shownBlocks = blocks;
+}
+
+bool HasShownBlocks() {
+    return !g_shownBlocks.empty();
+}
+
+bool IsBlockShown(u32 blockNum) {
+    return g_shownBlocks.empty() || std::find(g_shownBlocks.begin(), g_shownBlocks.end(), blockNum) != g_shownBlocks.end();
 }
 
 }
