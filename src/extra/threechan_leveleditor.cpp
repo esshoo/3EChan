@@ -1,4 +1,5 @@
 #include "extra/threechan_leveleditor.h"
+#include "extra/parameterdata.h"
 
 #include "ai/humanoid.h"
 #include "ai/obstacle.h"
@@ -81,7 +82,10 @@ std::vector<UndoStep> g_undo;
 UndoStep g_remembered;
 bool g_rememberedValid = false;
 bool g_editorOpen = false;
+constexpr const char* kEditorDir = "~editor"; // in-game editing folder
 bool g_playMode = false;
+bool g_editingSession = false;
+std::string g_project = "3EChanLevels";
 ThreeChanLevelEditor::EditorCamera g_camera;
 
 bool IsKind(const WDBParameterObject& object, const char* kind) {
@@ -198,7 +202,7 @@ Thing* FindThingIn(ccList& list, u32 nameCRC, const LVector& near, s64& bestDist
     Thing* best = nullptr;
     for (ccMinNode* node = list.head; node; node = node->next) {
         Thing* thing = static_cast<Thing*>(static_cast<ccNode*>(node));
-        if (!thing || thing->GetNameCRC() != nameCRC) continue;
+        if (!thing || thing->GetNameCRC() != nameCRC || (thing->flags & TF_DEAD)) continue;
         const s64 dx = static_cast<s64>(thing->pos.x) - near.x;
         const s64 dy = static_cast<s64>(thing->pos.y) - near.y;
         const s64 dz = static_cast<s64>(thing->pos.z) - near.z;
@@ -239,6 +243,44 @@ std::string DeletedRecord(const WDBParameterObject& object) {
 } // namespace
 
 namespace ThreeChanLevelEditor {
+
+Thing* FindLiveThing(const WDBParameterObject& object);
+void SetProject(const std::string& name);
+
+namespace {
+// Spawns the runtime thing of a level object now (same call as AI::Populate),
+// so a new object shows up immediately instead of after a reload.
+Thing* SpawnLive(const WDBParameterObject& object) {
+    DBRoot* root = object.root;
+    if (!g_ai || !root || root->type != 6 || FindLiveThing(object)) return nullptr;
+    if (IsKind(object, "point")) {
+        if (root->subType == 0) return nullptr; // player start
+        const DBAttrib* a5 = root->FindAttrib(5);
+        return g_ai->AddThingNoTagList(root->GetName(), root->subType, &root->pos, reinterpret_cast<const SVector*>(&root->field40),
+                                       a5 ? a5->strValue : nullptr, root);
+    }
+    if (IsKind(object, "mesh")) {
+        const DBMesh* mesh = static_cast<const DBMesh*>(root);
+        return g_ai->AddThingNoTagList(root->GetName(), root->subType, &root->pos, reinterpret_cast<const SVector*>(&root->field40),
+                                       mesh->fileName, root);
+    }
+    if (IsKind(object, "line") || IsKind(object, "volume")) {
+        return g_ai->AddThingNoTagList(root->GetName(), root->subType, &root->pos, nullptr, nullptr, root);
+    }
+    return nullptr;
+}
+
+// Removes the runtime thing the way the game removes dead things.
+void KillLive(Thing* thing) {
+    if (thing && thing != Player::s_player) thing->Kill();
+}
+
+// After an edit changed whether an object exists, make the level match.
+void SyncExistence(const WDBParameterObject& object, Thing* before) {
+    if (object.root->type == kDeletedMarker) KillLive(before);
+    else if (!before) SpawnLive(object);
+}
+} // namespace
 
 bool CloneRoot(const char* kind, const DBRoot* source, const LVector& newPos, WDBParameterObject& outCreated);
 
@@ -466,6 +508,7 @@ void MoveObject(const WDBParameterObject& object, const LVector& newPos) {
 void DeleteObject(const WDBParameterObject& object) {
     if (!CanDelete(object) || IsDeleted(object)) return;
     PushUndo(object, false);
+    KillLive(FindLiveThing(object));
     object.root->type = kDeletedMarker;
     object.root->subType = kDeletedMarker;
 }
@@ -563,6 +606,7 @@ bool CloneRoot(const char* kind, const DBRoot* source, const LVector& newPos, WD
         volume->bboxMax.x += dx; volume->bboxMax.y += dy; volume->bboxMax.z += dz;
     }
     PushUndo(created, true);
+    SpawnLive(created);
     outCreated = created;
     return true;
 }
@@ -586,12 +630,14 @@ bool RevertObject(const WDBParameterObject& object) {
     if (!original) {
         // An added object: removing it is the original state.
         PushUndo(object, false);
+        KillLive(FindLiveThing(object));
         object.root->type = kDeletedMarker;
         object.root->subType = kDeletedMarker;
         return true;
     }
 
     PushUndo(object, false);
+    Thing* live = FindLiveThing(object);
     const LVector oldPos = object.root->pos;
     WriteValues(object, original->values);
     DBRoot* root = object.root;
@@ -612,6 +658,7 @@ bool RevertObject(const WDBParameterObject& object) {
         }
     }
     SyncLiveThing(object, oldPos);
+    SyncExistence(object, live);
     return true;
 }
 
@@ -628,7 +675,9 @@ bool Undo() {
         UndoStep redo = step;
         redo.before = ReadValues(object); // state to go back to on redo
         g_redo.push_back(std::move(redo));
+        Thing* live = FindLiveThing(object);
         if (step.created) {
+            KillLive(live);
             object.root->type = kDeletedMarker;
             object.root->subType = kDeletedMarker;
             return true;
@@ -636,6 +685,7 @@ bool Undo() {
         const LVector oldPos = object.root->pos;
         WriteValues(object, step.before);
         SyncLiveThing(object, oldPos);
+        SyncExistence(object, live);
         return true;
     }
     return false;
@@ -654,9 +704,11 @@ bool Redo() {
         UndoStep undo = step;
         undo.before = ReadValues(object);
         g_undo.push_back(std::move(undo));
+        Thing* live = FindLiveThing(object);
         const LVector oldPos = object.root->pos;
         WriteValues(object, step.before);
         SyncLiveThing(object, oldPos);
+        SyncExistence(object, live);
         return true;
     }
     return false;
@@ -687,10 +739,11 @@ bool IsValidModName(const std::string& modName) {
 }
 
 std::string BuildModFilePath(const std::string& modName) {
+    // Saves go to the editing folder; only Export copies a project into ~mods.
     char relative[96];
     std::snprintf(relative, sizeof(relative), "levels/lev%02d/parameters_petal%02u.json",
                   g_capture.levelID, g_capture.petalIndex);
-    return std::string(apppaths::kModsDir) + "/" + modName + "/" + relative;
+    return std::string(kEditorDir) + "/" + modName + "/" + relative;
 }
 
 bool SaveMod(const std::string& modName, std::string& outPath, u32& outCount, std::string& error) {
@@ -1202,6 +1255,7 @@ bool BuildSampleLevel(std::string& message) {
         message = error;
         return false;
     }
+    SetProject("3EChanArena");
     ReloadCurrentPetal();
     message = "Sample level created: " + std::to_string(added) + " new objects saved to " + path;
     return true;
@@ -1236,6 +1290,7 @@ bool BuildEmptyLevel(const std::string& modName, std::string& message) {
     }
     g_undo.clear();
     g_redo.clear();
+    SetProject(modName);
     ReloadCurrentPetal();
     message = std::to_string(removed);
     return true;
@@ -1248,7 +1303,7 @@ bool RestoreOriginal(const std::string& modName, bool wholeMod, std::string& mes
     }
     if (IsValidModName(modName)) {
         std::error_code ec;
-        if (wholeMod) std::filesystem::remove_all(std::filesystem::path(std::string(apppaths::kModsDir) + "/" + modName), ec);
+        if (wholeMod) std::filesystem::remove_all(std::filesystem::path(std::string(kEditorDir) + "/" + modName), ec);
         else std::filesystem::remove(std::filesystem::path(BuildModFilePath(modName)), ec);
 #ifdef MOD_LOADER
         ModLoader::Instance().Reload();
@@ -1261,6 +1316,99 @@ bool RestoreOriginal(const std::string& modName, bool wholeMod, std::string& mes
         return false;
     }
     return true;
+}
+
+
+// ---- editing folder (staging) and export ----------------------------------
+
+void SetEditingSession(bool active) {
+    g_editingSession = active;
+}
+
+bool IsEditingSession() {
+    return g_editingSession;
+}
+
+void SetProject(const std::string& name) {
+    if (IsValidModName(name)) g_project = name;
+}
+
+const std::string& GetProject() {
+    return g_project;
+}
+
+bool ApplyStagingOverride(Database* database, s32 levelID, u32 petalIndex) {
+    if (!g_editingSession || !database || !IsValidModName(g_project)) return false;
+    char relative[96];
+    std::snprintf(relative, sizeof(relative), "levels/lev%02d/parameters_petal%02u.json", levelID, petalIndex);
+    const std::string path = std::string(kEditorDir) + "/" + g_project + "/" + relative;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(std::filesystem::path(path), ec)) return false;
+    LOG("[3EChanLevelEditor] Editing session: using %s instead of mods", path.c_str());
+    ApplyWDBParameterOverrides(database, path.c_str());
+    return true;
+}
+
+std::vector<std::string> ListProjects() {
+    std::vector<std::string> names;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(std::filesystem::path(kEditorDir), ec)) return names;
+    for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path(kEditorDir), ec)) {
+        if (entry.is_directory(ec)) names.push_back(entry.path().filename().string());
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+bool ExportProject(const std::string& name, std::string& message) {
+    if (!IsValidModName(name)) {
+        message = "Invalid project name.";
+        return false;
+    }
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path source = fs::path(kEditorDir) / name / "levels";
+    if (!fs::is_directory(source, ec)) {
+        message = "Nothing saved in this project yet.";
+        return false;
+    }
+    const fs::path target = fs::path(apppaths::kModsDir) / name / "levels";
+    fs::remove_all(target, ec); // the mod becomes exactly the project
+    fs::create_directories(target, ec);
+    fs::copy(source, target, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+        message = ec.message();
+        return false;
+    }
+#ifdef MOD_LOADER
+    ModLoader::Instance().Reload();
+#endif
+    message = (fs::path(apppaths::kModsDir) / name).generic_string();
+    return true;
+}
+
+bool OpenModInProject(const std::string& name, std::string& message) {
+    if (!IsValidModName(name)) {
+        message = "Invalid project name.";
+        return false;
+    }
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path project = fs::path(kEditorDir) / name;
+    if (!fs::exists(project / "levels", ec)) {
+        const fs::path mod = fs::path(apppaths::kModsDir) / name / "levels";
+        fs::create_directories(project, ec);
+        if (fs::is_directory(mod, ec)) fs::copy(mod, project / "levels", fs::copy_options::recursive, ec);
+    }
+    SetProject(name);
+    return !ec;
+}
+
+
+void RespawnLive(const WDBParameterObject& object) {
+    if (!object.root) return;
+    KillLive(FindLiveThing(object));
+    if (object.root->type != kDeletedMarker) SpawnLive(object);
 }
 
 }

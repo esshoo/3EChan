@@ -77,6 +77,7 @@ bool g_windowOpen = false;
 bool g_pendingNewLevel = false;
 int g_pendingChoice = -1;
 bool g_restoreWholeMod = false;
+bool g_respawnPending = false; // rebuild the selected object when the edit ends
 bool g_dirty = false;            // edits not saved yet
 bool g_exitRequested = false;
 char g_importPath[260] = "";
@@ -109,6 +110,20 @@ struct Icon {
 void SetStatus(const std::string& message, bool isError) {
     g_status = message;
     g_statusIsError = isError;
+}
+
+// Current editing project (folder in ~editor); kept in step with the core.
+void SetProjectName(const char* name) {
+    std::snprintf(g_modName, sizeof(g_modName), "%s", name);
+    LE::SetProject(g_modName);
+}
+
+void ExportCurrent() {
+    std::string message;
+    if (g_dirty) SetStatus(Text("Save first: only saved changes are exported.", "3E_LE_EXPORTSAVEFIRST"), true);
+    else if (LE::ExportProject(g_modName, message))
+        SetStatus(Format("Exported to %s. It now shows in normal play (Options > Mods).", "3E_LE_EXPORTED", message.c_str()), false);
+    else SetStatus(message, true);
 }
 
 void MarkChanged() {
@@ -654,7 +669,8 @@ void Save(bool apply) {
     }
     g_dirty = false;
     if (count == 0) SetStatus(Text("No changes: this level is back to the original.", "3E_LE_NOCHANGE"), false);
-    else SetStatus(Format("Saved %d object(s) to %s", "3E_LE_SAVED", static_cast<int>(count), path.c_str()), false);
+    else SetStatus(Format("Saved %d object(s) to %s (editing folder). Export to mods to use it in the game.", "3E_LE_SAVED",
+                          static_cast<int>(count), path.c_str()), false);
     if (apply && !LE::ReloadCurrentPetal()) {
         SetStatus(Text("Saved, but the level could not be reloaded now.", "3E_LE_NORELOAD"), true);
     }
@@ -734,11 +750,17 @@ void DrawToolbar(const std::vector<WDBParameterObject>& objects) {
     ImGui::PopStyleColor();
     ImGui::SameLine();
     ImGui::SetNextItemWidth(140.0f);
-    ImGui::InputText(Label("Mod", "3E_LE_MODNAME", "3E_LE_ModName").c_str(), g_modName, sizeof(g_modName));
+    if (ImGui::InputText(Label("Project", "3E_LE_MODNAME", "3E_LE_ModName").c_str(), g_modName, sizeof(g_modName))) {
+        LE::SetProject(g_modName);
+    }
     ImGui::SameLine();
     if (ImGui::Button(Label("Save", "3E_LE_SAVE", "3E_LE_Save").c_str())) Save(false);
     ImGui::SameLine();
     if (ImGui::Button(Label("Apply (save + reload)", "3E_LE_APPLY", "3E_LE_Apply").c_str())) Save(true);
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.4f, 0.05f, 1.0f));
+    if (ImGui::Button(Label("Export to mods", "3E_LE_EXPORT", "3E_LE_Export").c_str())) ExportCurrent();
+    ImGui::PopStyleColor();
     ImGui::SameLine();
     ImGui::BeginDisabled(!LE::CanUndo());
     if (ImGui::ArrowButton("##undo", ImGuiDir_Left) || false) {
@@ -889,6 +911,7 @@ void DrawAttributes(const WDBParameterObject& object) {
             if (attrib.strValue) std::snprintf(buffer, sizeof(buffer), "%s", attrib.strValue);
             if (ImGui::InputText(label, buffer, sizeof(buffer))) {
                 LE::SetAttributeString(root, i, buffer);
+                g_respawnPending = true;
                 MarkChanged();
             }
         }
@@ -896,6 +919,7 @@ void DrawAttributes(const WDBParameterObject& object) {
             int value = static_cast<int>(attrib.value);
             if (ImGui::InputInt(label, &value)) {
                 attrib.value = static_cast<u32>(value);
+                g_respawnPending = true;
                 MarkChanged();
             }
         }
@@ -938,6 +962,7 @@ void DrawProperties(const std::vector<WDBParameterObject>& objects) {
     int fields[3] = { root->field40, root->field44, root->field48 };
     if (ImGui::DragInt3(Label("Rotation / extra", "3E_LE_FIELDS", "3E_LE_Fields").c_str(), fields, 16.0f)) {
         LE::CommitRemembered();
+        g_respawnPending = true;
         root->field40 = fields[0];
         root->field44 = fields[1];
         root->field48 = fields[2];
@@ -947,6 +972,7 @@ void DrawProperties(const std::vector<WDBParameterObject>& objects) {
     ImGui::SetNextItemWidth(110.0f);
     if (ImGui::InputInt(Label("Type", "3E_LE_TYPE", "3E_LE_Type").c_str(), &type)) {
         LE::CommitRemembered();
+        g_respawnPending = true;
         root->type = static_cast<u16>(std::clamp(type, 0, 0xFFFF));
         MarkChanged();
     }
@@ -954,6 +980,7 @@ void DrawProperties(const std::vector<WDBParameterObject>& objects) {
     ImGui::SetNextItemWidth(110.0f);
     if (ImGui::InputInt(Label("Subtype", "3E_LE_SUBTYPE", "3E_LE_Subtype").c_str(), &subType)) {
         LE::CommitRemembered();
+        g_respawnPending = true;
         root->subType = static_cast<u16>(std::clamp(subType, 0, 0xFFFF));
         MarkChanged();
     }
@@ -1002,6 +1029,10 @@ void DrawProperties(const std::vector<WDBParameterObject>& objects) {
             LE::MoveObject(object, player->pos);
             MarkChanged();
         }
+    }
+    if (g_respawnPending && !ImGui::IsAnyItemActive()) {
+        g_respawnPending = false;
+        LE::RespawnLive(object);
     }
     ImGui::End();
 }
@@ -1169,7 +1200,7 @@ void RunPendingNewLevel() {
     g_pendingNewLevel = false;
     std::string message;
     if (LE::BuildEmptyLevel(g_newLevelName, message)) {
-        std::snprintf(g_modName, sizeof(g_modName), "%s", g_newLevelName);
+        SetProjectName(g_newLevelName);
         g_dirty = false;
         g_hasSelection = false;
         SetStatus(Format("New level \"%s\" created (%s objects removed). Add characters and objects from the add bar, then Apply.",
@@ -1248,10 +1279,58 @@ void OpenFolder(const std::string& path) {
 #endif
 }
 
+void DrawProjects() {
+    ImGui::SeparatorText(Text("Editing folder (projects)", "3E_LE_PROJECTS").c_str());
+    ImGui::TextWrapped("%s", Text("Saves go to ~editor/<project>. The game shows them only while the editor is open. "
+                                  "Export to mods when you are done; anything not exported does not show in normal play.",
+                                  "3E_LE_PROJHELP").c_str());
+    static std::string deleteProject;
+    for (const std::string& name : LE::ListProjects()) {
+        ImGui::PushID(name.c_str());
+        const bool current = name == g_modName;
+        if (current) ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "%s  *", name.c_str());
+        else ImGui::TextUnformatted(name.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton(Label("Edit", "3E_LE_MODEDIT", "3E_LE_ProjEdit").c_str())) {
+            SetProjectName(name.c_str());
+            SetStatus(Format("Editing project \"%s\". Reload the level to see its saved changes.", "3E_LE_PROJEDITING", name.c_str()), false);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton(Label("Export to mods", "3E_LE_EXPORT", "3E_LE_ProjExport").c_str())) {
+            std::string message;
+            if (LE::ExportProject(name, message))
+                SetStatus(Format("Exported to %s. It now shows in normal play (Options > Mods).", "3E_LE_EXPORTED", message.c_str()), false);
+            else SetStatus(message, true);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton(Label("Folder", "3E_LE_MODFOLDER", "3E_LE_ProjFolder").c_str())) OpenFolder("~editor/" + name);
+        ImGui::SameLine();
+        if (ImGui::SmallButton(Label("Delete", "3E_LE_MODDELETE", "3E_LE_ProjDelete").c_str())) {
+            deleteProject = name;
+            ImGui::OpenPopup("3E_LE_DeleteProject");
+        }
+        if (ImGui::BeginPopup("3E_LE_DeleteProject")) {
+            ImGui::TextUnformatted(Format("Delete the project \"%s\" from the editing folder? Exported mods are not touched.",
+                                          "3E_LE_PROJDELETEQ", deleteProject.c_str()).c_str());
+            if (ImGui::Button(Label("Yes, delete", "3E_LE_MODDELETEYES", "3E_LE_ProjDeleteYes").c_str())) {
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path("~editor") / deleteProject, ec);
+                SetStatus(ec ? ec.message() : Text("Project deleted.", "3E_LE_PROJDELETED"), ec.operator bool());
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(Label("Cancel", "3E_LE_CANCEL", "3E_LE_Cancel").c_str())) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        ImGui::PopID();
+    }
+}
+
 void DrawModsManager() {
+    DrawProjects();
     ImGui::SeparatorText(Text("Mods", "3E_LE_MODS").c_str());
-    ImGui::TextWrapped("%s", Text("Every mod in the ~mods folder. Tick to enable, Edit to save your changes into it, "
-                                  "or load one of its levels.", "3E_LE_MODSHELP").c_str());
+    ImGui::TextWrapped("%s", Text("Exported mods in ~mods (what normal play uses). Tick to enable; Edit copies a mod into the "
+                                  "editing folder to change it; click a level to edit it.", "3E_LE_MODSHELP").c_str());
 #ifdef MOD_LOADER
     const std::vector<ModInfo> mods = ModLoader::Instance().GetMods();
     if (mods.empty()) ImGui::TextDisabled("%s", Text("No mods yet.", "3E_LE_NOMODS").c_str());
@@ -1268,8 +1347,10 @@ void DrawModsManager() {
         else ImGui::TextUnformatted(mod.folder.c_str());
         ImGui::SameLine();
         if (ImGui::SmallButton(Label("Edit", "3E_LE_MODEDIT", "3E_LE_ModEdit").c_str())) {
-            std::snprintf(g_modName, sizeof(g_modName), "%s", mod.folder.c_str());
-            SetStatus(Format("Changes are now saved into the mod \"%s\".", "3E_LE_MODEDITING", mod.folder.c_str()), false);
+            std::string message;
+            LE::OpenModInProject(mod.folder, message);
+            SetProjectName(mod.folder.c_str());
+            SetStatus(Format("Editing project \"%s\" (copied from the mod). Save, then Export to update the mod.", "3E_LE_MODEDITING", mod.folder.c_str()), false);
         }
         ImGui::SameLine();
         if (ImGui::SmallButton(Label("Folder", "3E_LE_MODFOLDER", "3E_LE_ModFolder").c_str())) OpenFolder(ModsDir() + "/" + mod.folder);
@@ -1301,7 +1382,9 @@ void DrawModsManager() {
                                                       : ("lev" + std::to_string(level) + " / " + std::to_string(petal + 1));
                 if (ImGui::SmallButton(label.c_str()) && choice >= 0) {
                     g_levelChoice = choice;
-                    std::snprintf(g_modName, sizeof(g_modName), "%s", mod.folder.c_str());
+                    std::string message;
+                    LE::OpenModInProject(mod.folder, message);
+                    SetProjectName(mod.folder.c_str());
                     LE::SetEditorOpen(true);
                     RequestLoad(choice);
                 }
@@ -1318,16 +1401,15 @@ void DrawModsManager() {
     ImGui::SetNextItemWidth(160.0f);
     ImGui::InputText("##newmod", g_newModName, sizeof(g_newModName));
     ImGui::SameLine();
-    if (ImGui::Button(Label("New mod", "3E_LE_MODNEW", "3E_LE_ModNew").c_str())) {
+    if (ImGui::Button(Label("New project", "3E_LE_PROJNEW", "3E_LE_ProjNew").c_str())) {
         if (!LE::IsValidModName(g_newModName)) {
             SetStatus(Text("Invalid level name (letters, numbers, - and _ only).", "3E_LE_BADNAME"), true);
         }
         else {
             std::error_code ec;
-            std::filesystem::create_directories(std::filesystem::path(ModsDir()) / g_newModName, ec);
-            std::snprintf(g_modName, sizeof(g_modName), "%s", g_newModName);
-            ReloadMods();
-            SetStatus(Format("Changes are now saved into the mod \"%s\".", "3E_LE_MODEDITING", g_newModName), false);
+            std::filesystem::create_directories(std::filesystem::path("~editor") / g_newModName, ec);
+            SetProjectName(g_newModName);
+            SetStatus(Format("New project \"%s\". Save your edits, then Export to mods.", "3E_LE_PROJNEWDONE", g_newModName), false);
         }
     }
 
@@ -1403,6 +1485,20 @@ void DrawTab() {
 }
 
 void DrawEditor() {
+    // Editing session: the project's saved files show only while the editor is
+    // open. When it closes, reload so the level is back to what mods give.
+    {
+        static bool wasSession = false;
+        const bool session = g_windowOpen || LE::IsEditorOpen();
+        LE::SetEditingSession(session);
+        if (!ImGui::IsAnyItemActive() && LE::GetProject() != g_modName) {
+            std::snprintf(g_modName, sizeof(g_modName), "%s", LE::GetProject().c_str());
+        }
+        if (wasSession && !session && LE::HasCapture() && g_game && g_game->GetState() == GameState::Play) {
+            LE::ReloadCurrentPetal();
+        }
+        wasSession = session;
+    }
     RunPendingNewLevel();
     if (g_exitRequested) {
         ImGui::OpenPopup("3E_LE_ExitPopup");

@@ -3915,8 +3915,10 @@ bool World::Load(const std::string& lcfPath) {
         g_database->Scan(data + entries[i].offset, entries[i].size);
     }
     ThreeChanLevelEditor::OnPetalScanned(g_database, GetCurLevelID(), petalIdx);
+    const bool editorStagingApplied = ThreeChanLevelEditor::ApplyStagingOverride(g_database, GetCurLevelID(), petalIdx);
+    (void)editorStagingApplied;
 #ifdef MOD_LOADER
-    {
+    if (!editorStagingApplied) {
         char levelScope[16], parameterName[32];
         std::snprintf(levelScope, sizeof(levelScope), "lev%02d", GetCurLevelID());
         std::snprintf(parameterName, sizeof(parameterName), "parameters_petal%02u", petalIdx);
@@ -4834,8 +4836,10 @@ void World::LoadPetal(u32 petalIndex) {
             g_database->Scan(data + entries[i].offset, entries[i].size);
         }
         ThreeChanLevelEditor::OnPetalScanned(g_database, GetCurLevelID(), pi);
+        const bool editorStagingApplied = ThreeChanLevelEditor::ApplyStagingOverride(g_database, GetCurLevelID(), pi);
+        (void)editorStagingApplied;
 #ifdef MOD_LOADER
-        {
+        if (!editorStagingApplied) {
             char levelScope[16], parameterName[32];
             std::snprintf(levelScope, sizeof(levelScope), "lev%02d", GetCurLevelID());
             std::snprintf(parameterName, sizeof(parameterName), "parameters_petal%02u", pi);

@@ -101,7 +101,16 @@ load can be added; characters from other levels may show wrong textures.
 ring of different characters from the whole game plus extra items around
 Jackie's start point, saved as the mod `3EChanArena`.
 
-Changes are written to `~mods/<mod name>/levels/levXX/parameters_petalNN.json`
+**Editing folder and export.** Saves go to the editing folder
+`~editor/<project>/levels/levXX/parameters_petalNN.json`. While the editor is
+open the game uses the project's files instead of mods for that level part;
+when it closes the level reloads and only exported mods apply. **Export to
+mods** copies the project's levels into `~mods/<project>` (replacing that
+mod's levels) so it shows in normal play. Adding, deleting, undoing and
+property edits update the running level immediately (the object's runtime
+thing is spawned, removed or rebuilt).
+
+Exported files use the same format as `~mods/<mod name>/levels/levXX/parameters_petalNN.json`
 with the fingerprint of the original level: changed objects in the exporter
 format, deleted objects as `"deleted": true` (kept in place with an unused
 type so other objects keep their ordinals), and new objects as

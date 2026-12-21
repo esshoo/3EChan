@@ -170,6 +170,27 @@ bool AddCopyOf(const WDBParameterObject& object, const LVector& pos, WDBParamete
 // point, saved as the mod "3EChanArena" and applied.
 bool BuildSampleLevel(std::string& message);
 
+// ---- editing folder and export ----------------------------------------------
+// Saves go to ~editor/<project>/levels/...; the game only shows them while an
+// editing session is open. ExportProject copies the project into ~mods so it
+// shows in normal play.
+void SetEditingSession(bool active);
+bool IsEditingSession();
+void SetProject(const std::string& name);
+const std::string& GetProject();
+// Called after a level part is scanned: applies the project's saved file
+// instead of mods while editing. Returns true when it did.
+bool ApplyStagingOverride(Database* database, s32 levelID, u32 petalIndex);
+std::vector<std::string> ListProjects();
+bool ExportProject(const std::string& name, std::string& message);
+// Starts editing a mod: copies ~mods/<name> into the editing folder (if the
+// project does not exist yet) and makes it the current project.
+bool OpenModInProject(const std::string& name, std::string& message);
+
+// Rebuilds the runtime thing of an object from its current data, so changes
+// to type, rotation or attributes show immediately.
+void RespawnLive(const WDBParameterObject& object);
+
 // New empty level: removes every enemy, boss, generator and pickup of the
 // loaded level part (the map, Jackie, doors and zones stay) and saves it as
 // its own mod, ready to be filled from the add bar.
