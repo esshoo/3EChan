@@ -77,6 +77,10 @@ bool g_windowOpen = false;
 bool g_pendingNewLevel = false;
 int g_pendingChoice = -1;
 bool g_restoreWholeMod = false;
+// Property-window buttons queue their action; it runs next frame on the same
+// path as the keyboard shortcuts (outside any window).
+enum class PendingAction { None, Duplicate, Delete, Revert, ToJackie };
+PendingAction g_pendingAction = PendingAction::None;
 bool g_respawnPending = false; // rebuild the selected object when the edit ends
 bool g_dirty = false;            // edits not saved yet
 bool g_exitRequested = false;
@@ -696,6 +700,36 @@ void RotateSelected(const std::vector<WDBParameterObject>& objects, s32 amount) 
     MarkChanged();
 }
 
+void RunPendingAction(const std::vector<WDBParameterObject>& objects) {
+    const PendingAction action = g_pendingAction;
+    g_pendingAction = PendingAction::None;
+    if (action == PendingAction::None) return;
+    const WDBParameterObject* selected = FindSelected(objects);
+    if (!selected) return;
+    switch (action) {
+    case PendingAction::Duplicate:
+        DuplicateSelected(objects, false);
+        break;
+    case PendingAction::Delete:
+        DeleteSelected(objects);
+        break;
+    case PendingAction::Revert:
+        LE::RevertObject(*selected);
+        MarkChanged();
+        break;
+    case PendingAction::ToJackie: {
+        const WDBParameterObject object = *selected;
+        LE::BeginEdit(object);
+        LE::MoveObject(object, LE::GetJackiePosition());
+        LE::RespawnLive(object);
+        MarkChanged();
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 void HandleShortcuts(const std::vector<WDBParameterObject>& objects) {
     ImGuiIO& io = ImGui::GetIO();
     if (io.WantTextInput || g_drag == DragMode::Look) return;
@@ -933,7 +967,7 @@ void DrawAttributes(const WDBParameterObject& object) {
 void DrawProperties(const std::vector<WDBParameterObject>& objects) {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x - 350.0f, viewport->Pos.y + 140.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(340.0f, 460.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(340.0f, 580.0f), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin(Label("Properties", "3E_LE_PROPS", "3E_LE_Props").c_str())) {
         ImGui::End();
         return;
@@ -1015,24 +1049,16 @@ void DrawProperties(const std::vector<WDBParameterObject>& objects) {
     if (ImGui::Button(Label("Focus (F)", "3E_LE_FOCUS", "3E_LE_Focus").c_str())) LE::FocusCameraOn(root->pos);
     ImGui::SameLine();
     ImGui::BeginDisabled(!LE::CanDuplicate(object));
-    if (ImGui::Button(Label("Duplicate (Ctrl+D)", "3E_LE_DUP", "3E_LE_Dup").c_str())) DuplicateSelected(objects, false);
+    if (ImGui::Button(Label("Duplicate (Ctrl+D)", "3E_LE_DUP", "3E_LE_Dup").c_str())) g_pendingAction = PendingAction::Duplicate;
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(!LE::CanDelete(object) || LE::IsDeleted(object));
-    if (ImGui::Button(Label("Delete (Del)", "3E_LE_DEL", "3E_LE_Del").c_str())) DeleteSelected(objects);
+    if (ImGui::Button(Label("Delete (Del)", "3E_LE_DEL", "3E_LE_Del").c_str())) g_pendingAction = PendingAction::Delete;
     ImGui::EndDisabled();
-    if (ImGui::Button(Label("Revert to original", "3E_LE_REVERT", "3E_LE_Revert").c_str())) {
-        LE::RevertObject(object);
-        MarkChanged();
-    }
+    if (ImGui::Button(Label("Revert to original", "3E_LE_REVERT", "3E_LE_Revert").c_str())) g_pendingAction = PendingAction::Revert;
     if (Player::s_player) {
         ImGui::SameLine();
-        if (ImGui::Button(Label("Move to Jackie", "3E_LE_TOJACKIE", "3E_LE_ToJackie").c_str())) {
-            LE::BeginEdit(object);
-            LE::MoveObject(object, LE::GetJackiePosition());
-            MarkChanged();
-            g_respawnPending = true;
-        }
+        if (ImGui::Button(Label("Move to Jackie", "3E_LE_TOJACKIE", "3E_LE_ToJackie").c_str())) g_pendingAction = PendingAction::ToJackie;
         const LVector jackie = LE::GetJackiePosition();
         ImGui::TextDisabled("Jackie: %d %d %d", jackie.x, jackie.y, jackie.z);
     }
@@ -1524,10 +1550,10 @@ void DrawEditor() {
     }
     RunPendingNewLevel();
     if (g_exitRequested) {
-        ImGui::OpenPopup("3E_LE_ExitPopup");
+        ImGui::OpenPopup(Label("Level Editor", "3E_LE_TITLE", "3E_LE_ExitPopup").c_str());
         g_exitRequested = false;
     }
-    if (ImGui::BeginPopupModal("3E_LE_ExitPopup", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (ImGui::BeginPopupModal(Label("Level Editor", "3E_LE_TITLE", "3E_LE_ExitPopup").c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextUnformatted(Text("You have edits that are not saved. Save them before leaving?", "3E_LE_EXITQ").c_str());
         if (ImGui::Button(Label("Save and apply", "3E_LE_EXITSAVE", "3E_LE_ExitSave").c_str())) {
             Save(true);
@@ -1577,6 +1603,7 @@ void DrawEditor() {
     UpdateCameraInput();
     DrawViewport(objects);
     HandleShortcuts(objects);
+    RunPendingAction(objects);
     DrawToolbar(objects);
     DrawOutliner(objects);
     DrawProperties(objects);
